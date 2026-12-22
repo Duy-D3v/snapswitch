@@ -41,6 +41,7 @@ object ShizukuBridge {
         Shizuku.UserServiceArgs(
             ComponentName(BuildConfig.APPLICATION_ID, SwitcherUserService::class.java.name)
         )
+            .tag("snapswitch_switcher")
             .daemon(false)
             .processNameSuffix("switcher")
             .debuggable(BuildConfig.DEBUG)
@@ -137,7 +138,7 @@ object ShizukuBridge {
         if (!hasPermission()) return Status.PERMISSION_REQUIRED
         val svc = service
         if (svc != null && svc.asBinder().pingBinder()) return Status.CONNECTED
-        return if (isBinding) Status.BINDING else Status.BINDING
+        return Status.BINDING
     }
 
     fun requestPermission(): Boolean {

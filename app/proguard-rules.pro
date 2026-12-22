@@ -19,6 +19,7 @@
 -keep class org.lsposed.hiddenapibypass.** { *; }
 
 # Keep Android components declared in AndroidManifest
+-keep class com.snapswitch.SnapSwitchApp { *; }
 -keep class com.snapswitch.service.SnapSwitchAccessibilityService { *; }
 -keep class com.snapswitch.ui.MainActivity { *; }
 

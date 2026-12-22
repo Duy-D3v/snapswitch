@@ -1,11 +1,15 @@
 package com.snapswitch.ui
 
 import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import android.util.Log
@@ -13,6 +17,7 @@ import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -20,6 +25,7 @@ import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
 import com.snapswitch.BuildConfig
+import com.snapswitch.SnapSwitchApp
 import com.snapswitch.core.SnapSwitchPrefs
 import com.snapswitch.core.TriggerKey
 import com.snapswitch.service.SnapSwitchAccessibilityService
@@ -46,7 +52,11 @@ class MainActivity : Activity() {
     private lateinit var thumbnailsSwitch: Switch
 
     private val shizukuStatusListener: (ShizukuBridge.Status) -> Unit = {
-        runOnUiThread { refreshStatusIndicators() }
+        runOnUiThread {
+            if (!isFinishing && !isDestroyed && ::a11yStatusBadge.isInitialized) {
+                refreshStatusIndicators()
+            }
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -54,19 +64,35 @@ class MainActivity : Activity() {
         density = resources.displayMetrics.density
         prefs = SnapSwitchPrefs(this)
 
+        val root = buildContentView()
+        setContentView(root)
+        root.setOnApplyWindowInsetsListener { view, insets ->
+            val sysBars = insets.getInsets(WindowInsets.Type.systemBars())
+            view.setPadding(sysBars.left, sysBars.top, sysBars.right, sysBars.bottom)
+            insets
+        }
+        root.requestApplyInsets()
+
         configureSystemBars()
-        setContentView(buildContentView())
 
         ShizukuBridge.initialize()
         ShizukuBridge.addStatusListener(shizukuStatusListener)
 
-        handleVerifyIntentIfPresent(intent)
+        try {
+            handleVerifyIntentIfPresent(intent)
+        } catch (t: Throwable) {
+            Log.w(SnapSwitchAccessibilityService.VERIFY_TAG, "handleVerifyIntent failed: ${t.message}")
+        }
     }
 
     override fun onNewIntent(intent: Intent?) {
         super.onNewIntent(intent)
         setIntent(intent)
-        handleVerifyIntentIfPresent(intent)
+        try {
+            handleVerifyIntentIfPresent(intent)
+        } catch (t: Throwable) {
+            Log.w(SnapSwitchAccessibilityService.VERIFY_TAG, "handleVerifyIntent failed: ${t.message}")
+        }
     }
 
     override fun onResume() {
@@ -83,15 +109,24 @@ class MainActivity : Activity() {
 
     @Suppress("DEPRECATION")
     private fun configureSystemBars() {
-        if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.VANILLA_ICE_CREAM) {
-            window.statusBarColor = COLOR_BG
-            window.navigationBarColor = COLOR_BG
+        try {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+                window.statusBarColor = COLOR_BG
+                window.navigationBarColor = COLOR_BG
+            }
+            val decor = window.decorView
+            decor.post {
+                try {
+                    window.insetsController?.setSystemBarsAppearance(
+                        0,
+                        WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
+                            WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+                    )
+                } catch (_: Throwable) {
+                }
+            }
+        } catch (_: Throwable) {
         }
-        window.insetsController?.setSystemBarsAppearance(
-            0,
-            WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
-                WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
-        )
     }
 
     private fun handleVerifyIntentIfPresent(intent: Intent?) {
@@ -132,6 +167,7 @@ class MainActivity : Activity() {
         val scroll = ScrollView(this).apply {
             setBackgroundColor(COLOR_BG)
             isFillViewport = true
+            clipToPadding = false
             overScrollMode = View.OVER_SCROLL_NEVER
         }
 
@@ -145,15 +181,22 @@ class MainActivity : Activity() {
             )
         }
 
-        // Constrain max width cleanly for landscape tablets
+        // Constrain max width cleanly for landscape tablets and freeform windows
         val contentColumn = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            val maxWidth = minOf(resources.displayMetrics.widthPixels - dp(40), dp(640))
+            val availableWidth = (resources.displayMetrics.widthPixels - dp(40)).coerceAtLeast(dp(220))
+            val maxWidth = minOf(availableWidth, dp(640))
             layoutParams = LinearLayout.LayoutParams(maxWidth, ViewGroup.LayoutParams.WRAP_CONTENT)
         }
 
         // Header
         contentColumn.addView(buildHeader())
+
+        // Optional crash diagnostics banner if previous run crashed
+        val lastCrash = SnapSwitchApp.readLastCrash(this)
+        if (!lastCrash.isNullOrBlank()) {
+            contentColumn.addView(buildCrashBanner(lastCrash))
+        }
 
         // Section 1: System Status & Permissions
         contentColumn.addView(sectionLabel("SYSTEM STATUS & PERMISSIONS"))
@@ -217,6 +260,108 @@ class MainActivity : Activity() {
                 }
             )
         }
+    }
+
+    private fun buildCrashBanner(fullTrace: String): View {
+        val preview = fullTrace.lineSequence().take(12).joinToString("\n")
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(14), dp(16), dp(14))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(18).toFloat()
+                setColor(0xFF261519.toInt())
+                setStroke(dp(1), 0x66F87171)
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = dp(12)
+            }
+        }
+
+        card.addView(
+            TextView(this).apply {
+                text = "Last Crash Log"
+                setTextColor(0xFFFCA5A5.toInt())
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            }
+        )
+
+        card.addView(
+            TextView(this).apply {
+                text = preview
+                setTextColor(COLOR_TEXT_SECONDARY)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                typeface = Typeface.MONOSPACE
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    topMargin = dp(8)
+                    bottomMargin = dp(12)
+                }
+            }
+        )
+
+        val btnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        val copyBtn = TextView(this).apply {
+            text = "Copy Log"
+            setTextColor(COLOR_TEXT_PRIMARY)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(10).toFloat()
+                setColor(COLOR_BUTTON_BG)
+                setStroke(dp(1), COLOR_CARD_BORDER)
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { marginEnd = dp(8) }
+            setOnClickListener {
+                try {
+                    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                    cm?.setPrimaryClip(ClipData.newPlainText("SnapSwitch Crash Log", fullTrace))
+                    Toast.makeText(this@MainActivity, "Crash log copied", Toast.LENGTH_SHORT).show()
+                } catch (_: Throwable) {
+                }
+            }
+        }
+
+        val dismissBtn = TextView(this).apply {
+            text = "Dismiss"
+            setTextColor(0xFFFCA5A5.toInt())
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(10).toFloat()
+                setColor(0x33F87171)
+            }
+            setOnClickListener {
+                SnapSwitchApp.clearLastCrash(this@MainActivity)
+                card.visibility = View.GONE
+            }
+        }
+
+        btnRow.addView(copyBtn)
+        btnRow.addView(dismissBtn)
+        card.addView(btnRow)
+        return card
     }
 
     private fun buildStatusCard(): View {

@@ -76,7 +76,7 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
 
     private val verifyReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
-            if (intent == null) return
+            if (intent == null || !::hudController.isInitialized || !::prefs.isInitialized) return
             when (intent.action) {
                 Intent.ACTION_SCREEN_OFF -> {
                     stateMachine.resetAll()
@@ -137,6 +137,7 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        if (!::hudController.isInitialized || !::prefs.isInitialized) return
         if (event == null || event.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return
         val pkg = event.packageName?.toString()?.takeIf { it.isNotBlank() } ?: return
         val cls = event.className?.toString()
@@ -157,7 +158,7 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
     }
 
     override fun onKeyEvent(event: KeyEvent?): Boolean {
-        if (event == null) return false
+        if (event == null || !::hudController.isInitialized || !::prefs.isInitialized) return false
 
         val action = when (event.action) {
             KeyEvent.ACTION_DOWN -> CycleStateMachine.ACTION_DOWN
@@ -209,7 +210,9 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
 
     override fun onInterrupt() {
         stateMachine.resetAll()
-        hudController.hide()
+        if (::hudController.isInitialized) {
+            hudController.hide()
+        }
     }
 
     override fun onDestroy() {
@@ -240,6 +243,7 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
     // -------------------------------------------------------------------------
 
     fun handleVerifyCommand(mode: String) {
+        if (!::hudController.isInitialized || !::prefs.isInitialized) return
         when (mode.lowercase()) {
             "preview" -> triggerPreviewOverlay()
             "recents" -> triggerVerifyRecents()
