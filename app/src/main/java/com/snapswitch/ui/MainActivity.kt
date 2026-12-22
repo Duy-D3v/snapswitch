@@ -50,7 +50,11 @@ class MainActivity : Activity() {
 
     private lateinit var zeroAnimSwitch: Switch
     private lateinit var thumbnailsSwitch: Switch
+    private lateinit var keepAliveSwitch: Switch
     private lateinit var keyMonitorText: TextView
+
+    private var rootContentView: View? = null
+    private var systemBarsRunnable: Runnable? = null
 
     private val shizukuStatusListener: (ShizukuBridge.Status) -> Unit = {
         runOnUiThread {
@@ -74,6 +78,7 @@ class MainActivity : Activity() {
         prefs = SnapSwitchPrefs(this)
 
         val root = buildContentView()
+        rootContentView = root
         setContentView(root)
         root.setOnApplyWindowInsetsListener { view, insets ->
             val sysBars = insets.getInsets(WindowInsets.Type.systemBars())
@@ -84,7 +89,8 @@ class MainActivity : Activity() {
 
         configureSystemBars()
 
-        ShizukuBridge.initialize()
+        // MainActivity NEVER initializes, binds, or unbinds Shizuku; it only observes status
+        // while SnapSwitchAccessibilityService owns the daemon lifecycle exclusively.
         ShizukuBridge.addStatusListener(shizukuStatusListener)
 
         try {
@@ -120,6 +126,18 @@ class MainActivity : Activity() {
     override fun onDestroy() {
         SnapSwitchAccessibilityService.instance?.setKeyDebugListener(null)
         ShizukuBridge.removeStatusListener(shizukuStatusListener)
+        systemBarsRunnable?.let { runnable ->
+            try {
+                window?.decorView?.removeCallbacks(runnable)
+            } catch (_: Throwable) {
+            }
+        }
+        systemBarsRunnable = null
+        rootContentView?.setOnApplyWindowInsetsListener(null)
+        rootContentView = null
+        triggerOptionViews.clear()
+        delayOptionViews.clear()
+        maxAppsOptionViews.clear()
         super.onDestroy()
     }
 
@@ -131,7 +149,8 @@ class MainActivity : Activity() {
                 window.navigationBarColor = COLOR_BG
             }
             val decor = window.decorView
-            decor.post {
+            val runnable = Runnable {
+                if (isFinishing || isDestroyed) return@Runnable
                 try {
                     window.insetsController?.setSystemBarsAppearance(
                         0,
@@ -141,6 +160,8 @@ class MainActivity : Activity() {
                 } catch (_: Throwable) {
                 }
             }
+            systemBarsRunnable = runnable
+            decor.post(runnable)
         } catch (_: Throwable) {
         }
     }
@@ -159,23 +180,8 @@ class MainActivity : Activity() {
             Log.i(
                 SnapSwitchAccessibilityService.VERIFY_TAG,
                 "verify=$verifyMode a11y=disabled shizuku=${ShizukuBridge.getStatus()} " +
-                    "winAnim=$winAnim transAnim=$transAnim diag=[${ShizukuBridge.getDiagnostics()}]"
+                    "winAnim=$winAnim transAnim=$transAnim"
             )
-            if (verifyMode.equals("recents", ignoreCase = true)) {
-                Thread {
-                    val tasks = ShizukuBridge.getRecentTasks(prefs.maxApps).orEmpty()
-                    Log.i(
-                        SnapSwitchAccessibilityService.VERIFY_TAG,
-                        "verify=recents source=shizuku_from_activity count=${tasks.size}"
-                    )
-                    tasks.forEachIndexed { idx, task ->
-                        Log.i(
-                            SnapSwitchAccessibilityService.VERIFY_TAG,
-                            "  recent[$idx] taskId=${task.taskId} pkg=${task.packageName} cmp=${task.componentName}"
-                        )
-                    }
-                }.start()
-            }
         }
     }
 
@@ -431,11 +437,11 @@ class MainActivity : Activity() {
         card.addView(shizukuRow)
         card.addView(createDivider())
 
-        // Row 3: HyperOS Permissions & Battery
+        // Row 3: HyperOS Autostart, Pop-up & Battery
         card.addView(
             createActionRow(
-                title = "HyperOS Pop-up & Battery",
-                subtitle = "Allow \"Display pop-up windows in background\" & set Battery to No restrictions",
+                title = "HyperOS Autostart & Battery",
+                subtitle = "Enable Autostart, Display pop-up windows in background & Battery → No restrictions",
                 badge = null,
                 buttonText = "App Info",
                 onClick = { openAppInfoSettings() }
@@ -488,17 +494,30 @@ class MainActivity : Activity() {
         card.addView(
             createToggleRow(
                 title = "Live Preview Thumbnails",
-                subtitle = "Event-driven RGB_565 cache (< 2 MB RAM). Disable for icon-only mode",
+                subtitle = "TaskSnapshot + RGB_565 cache (trimmed automatically on low RAM)",
                 toggle = thumbnailsSwitch
             )
         )
         card.addView(createDivider())
 
-        // 5. Max Apps
+        // 5. Background Keep-Alive (HyperOS Clear-All Shield)
+        keepAliveSwitch = createSwitch(prefs.keepAliveEnabled) { checked ->
+            prefs.setKeepAliveEnabled(checked)
+        }
+        card.addView(
+            createToggleRow(
+                title = "Background Keep-Alive (HyperOS Clear-All Shield)",
+                subtitle = "Silent minimal foreground shield survives Clear All (zero polling, hideable in notification settings)",
+                toggle = keepAliveSwitch
+            )
+        )
+        card.addView(createDivider())
+
+        // 6. Max Apps
         card.addView(
             settingBlockTitle(
                 "Max Apps in HUD",
-                "Maximum number of recent apps displayed in the horizontal strip"
+                "Maximum number of recent apps displayed in the paged strip"
             )
         )
         card.addView(buildMaxAppsSelector())
@@ -658,6 +677,7 @@ class MainActivity : Activity() {
     private fun syncControlsFromPrefs() {
         zeroAnimSwitch.isChecked = prefs.zeroAnimSwitch
         thumbnailsSwitch.isChecked = prefs.thumbnailsEnabled
+        keepAliveSwitch.isChecked = prefs.keepAliveEnabled
         updateTriggerSelection()
         updateDelaySelection()
         updateMaxAppsSelection()
@@ -697,8 +717,17 @@ class MainActivity : Activity() {
             if (!ShizukuBridge.hasPermission()) {
                 ShizukuBridge.requestPermission()
             } else {
-                ShizukuBridge.ensureBoundIfPermitted()
-                Toast.makeText(this, "Shizuku service connected", Toast.LENGTH_SHORT).show()
+                val svc = SnapSwitchAccessibilityService.instance
+                if (svc != null) {
+                    svc.ensureShizukuBound()
+                    Toast.makeText(this, "Shizuku daemon service connected", Toast.LENGTH_SHORT).show()
+                } else {
+                    Toast.makeText(
+                        this,
+                        "Permission granted — enable Accessibility Service to start daemon",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
             }
         } else {
             val shizukuLaunch = packageManager.getLaunchIntentForPackage("moe.shizuku.privileged.api")

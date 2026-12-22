@@ -1,7 +1,9 @@
 package com.snapswitch.core
 
+import android.annotation.SuppressLint
 import android.content.Context
 import android.content.SharedPreferences
+import android.os.Build
 import android.view.KeyEvent
 
 enum class TriggerKey(
@@ -42,6 +44,10 @@ class SnapSwitchPrefs(context: Context) {
 
     @Volatile
     var maxApps: Int = DEFAULT_MAX_APPS
+        private set
+
+    @Volatile
+    var keepAliveEnabled: Boolean = defaultKeepAliveEnabled()
         private set
 
     private var onChangedCallback: ((String?) -> Unit)? = null
@@ -87,6 +93,7 @@ class SnapSwitchPrefs(context: Context) {
         restoreDelayMs = prefs.getInt(KEY_RESTORE_DELAY, DEFAULT_RESTORE_DELAY_MS).coerceIn(30, 1000)
         thumbnailsEnabled = prefs.getBoolean(KEY_THUMBNAILS, true)
         maxApps = prefs.getInt(KEY_MAX_APPS, DEFAULT_MAX_APPS).coerceIn(4, 40)
+        keepAliveEnabled = prefs.getBoolean(KEY_KEEP_ALIVE, defaultKeepAliveEnabled())
     }
 
     fun setTriggerKey(value: TriggerKey) {
@@ -116,6 +123,11 @@ class SnapSwitchPrefs(context: Context) {
         prefs.edit().putInt(KEY_MAX_APPS, clamped).apply()
     }
 
+    fun setKeepAliveEnabled(enabled: Boolean) {
+        keepAliveEnabled = enabled
+        prefs.edit().putBoolean(KEY_KEEP_ALIVE, enabled).apply()
+    }
+
     companion object {
         const val PREFS_NAME = "snapswitch_prefs"
         const val KEY_SCHEMA_VERSION = "prefs_schema_version"
@@ -126,11 +138,37 @@ class SnapSwitchPrefs(context: Context) {
         const val KEY_RESTORE_DELAY = "restore_delay_ms"
         const val KEY_THUMBNAILS = "thumbnails_enabled"
         const val KEY_MAX_APPS = "max_apps"
+        const val KEY_KEEP_ALIVE = "keep_alive_enabled"
 
         const val DEFAULT_RESTORE_DELAY_MS = 80
         const val DEFAULT_MAX_APPS = 40
 
         val RESTORE_DELAY_OPTIONS = intArrayOf(40, 80, 150, 250)
         val MAX_APPS_OPTIONS = intArrayOf(40, 12, 20)
+
+        fun defaultKeepAliveEnabled(): Boolean = isMiuiOrHyperOs()
+
+        fun isMiuiOrHyperOs(): Boolean {
+            val brand = Build.BRAND.orEmpty().lowercase()
+            val manufacturer = Build.MANUFACTURER.orEmpty().lowercase()
+            if (brand.contains("xiaomi") || brand.contains("redmi") || brand.contains("poco") ||
+                manufacturer.contains("xiaomi") || manufacturer.contains("redmi") || manufacturer.contains("poco")
+            ) {
+                return true
+            }
+            return getSystemProperty("ro.miui.ui.version.name").isNotEmpty() ||
+                getSystemProperty("ro.mi.os.version.name").isNotEmpty()
+        }
+
+        @SuppressLint("PrivateApi")
+        private fun getSystemProperty(key: String): String {
+            return try {
+                val clazz = Class.forName("android.os.SystemProperties")
+                val method = clazz.getMethod("get", String::class.java, String::class.java)
+                (method.invoke(null, key, "") as? String).orEmpty()
+            } catch (_: Throwable) {
+                ""
+            }
+        }
     }
 }

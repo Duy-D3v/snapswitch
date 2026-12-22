@@ -22,7 +22,7 @@ import kotlin.math.roundToInt
  * - Deliberately omits recycle() in entryRemoved() so ART reclaims evicted bitmaps safely
  *   without causing Canvas recycled-bitmap crashes during live HUD hot-updates.
  */
-class ThumbnailCache(maxEntries: Int = MAX_ENTRIES) {
+class ThumbnailCache(val maxEntries: Int = MAX_ENTRIES) {
 
     enum class ThumbSource {
         SNAPSHOT,
@@ -93,6 +93,14 @@ class ThumbnailCache(maxEntries: Int = MAX_ENTRIES) {
         val bmp = get(packageName) ?: return false
         if (bmp.isRecycled) return false
         return (SystemClock.elapsedRealtime() - meta.updatedAtMs) <= maxAgeMs
+    }
+
+    fun trimToSize(maxSize: Int) {
+        val target = maxSize.coerceAtLeast(0)
+        cache.trimToSize(target)
+        val remainingKeys = cache.snapshot().keys
+        entryMeta.keys.retainAll(remainingKeys)
+        taskIdToPackage.entries.removeIf { (_, pkg) -> pkg !in remainingKeys }
     }
 
     fun evictAll() {

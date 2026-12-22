@@ -5,6 +5,7 @@ import android.accessibilityservice.AccessibilityServiceInfo
 import android.annotation.SuppressLint
 import android.app.ActivityOptions
 import android.content.BroadcastReceiver
+import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -24,6 +25,7 @@ import com.snapswitch.core.RecentsParser
 import com.snapswitch.core.SnapSwitchPrefs
 import com.snapswitch.core.ThumbnailCache
 import com.snapswitch.shizuku.ShizukuBridge
+import rikka.shizuku.Shizuku
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -109,6 +111,19 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
     private var pendingRetryPackage: String? = null
     private var capturePending: Boolean = false
     private var receiverRegistered: Boolean = false
+    private var shizukuListenersRegistered: Boolean = false
+
+    private val shizukuBinderReceivedListener = Shizuku.OnBinderReceivedListener {
+        ShizukuBridge.onBinderReceived()
+    }
+
+    private val shizukuBinderDeadListener = Shizuku.OnBinderDeadListener {
+        ShizukuBridge.onBinderDead()
+    }
+
+    private val shizukuPermissionListener = Shizuku.OnRequestPermissionResultListener { requestCode, grantResult ->
+        ShizukuBridge.onPermissionResult(requestCode, grantResult)
+    }
 
     private val shizukuConnectListener: (ShizukuBridge.Status) -> Unit = { status ->
         if (status == ShizukuBridge.Status.CONNECTED) {
@@ -180,6 +195,10 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
         listener?.invoke("$lastPerfSummary\nKey: $lastKeySummary")
     }
 
+    fun ensureShizukuBound() {
+        ShizukuBridge.ensureBoundIfPermitted()
+    }
+
     @SuppressLint("UnspecifiedRegisterReceiverFlag")
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -204,11 +223,16 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
         stateMachine.setTriggerKeyCode(prefs.triggerKey.keyCode)
         prefs.registerListener { key ->
             stateMachine.setTriggerKeyCode(prefs.triggerKey.keyCode)
-            if (key == SnapSwitchPrefs.KEY_THUMBNAILS && !prefs.thumbnailsEnabled) {
-                cancelPendingCaptures()
-                thumbnailCache.evictAll()
-            } else if (key == SnapSwitchPrefs.KEY_MAX_APPS) {
-                scheduleRecentsWarmup(0L)
+            when (key) {
+                SnapSwitchPrefs.KEY_THUMBNAILS -> {
+                    if (!prefs.thumbnailsEnabled) {
+                        cancelPendingCaptures()
+                        thumbnailCache.evictAll()
+                    }
+                }
+
+                SnapSwitchPrefs.KEY_MAX_APPS -> scheduleRecentsWarmup(0L)
+                SnapSwitchPrefs.KEY_KEEP_ALIVE -> syncKeepAliveService()
             }
         }
 
@@ -224,8 +248,10 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
         }
         hudController.attach()
 
-        ShizukuBridge.initialize()
+        registerShizukuListeners()
         ShizukuBridge.addStatusListener(shizukuConnectListener)
+        ShizukuBridge.setDaemonActive(true)
+        syncKeepAliveService()
         scheduleRecentsWarmup(0L)
 
         val filter = IntentFilter().apply {
@@ -242,8 +268,40 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
         Log.i(
             VERIFY_TAG,
             "SnapSwitchAccessibilityService connected (trigger=${prefs.triggerKey.label}, " +
-                "keyFilterCap=$hasKeyFilterCapability, maxApps=${prefs.maxApps})"
+                "keyFilterCap=$hasKeyFilterCapability, maxApps=${prefs.maxApps}, keepAlivePref=${prefs.keepAliveEnabled})"
         )
+    }
+
+    private fun registerShizukuListeners() {
+        if (shizukuListenersRegistered) return
+        try {
+            Shizuku.addBinderReceivedListenerSticky(shizukuBinderReceivedListener)
+            Shizuku.addBinderDeadListener(shizukuBinderDeadListener)
+            Shizuku.addRequestPermissionResultListener(shizukuPermissionListener)
+            shizukuListenersRegistered = true
+        } catch (t: Throwable) {
+            Log.w(VERIFY_TAG, "Failed registering Shizuku listeners: ${t.message}")
+        }
+    }
+
+    private fun unregisterShizukuListeners() {
+        if (!shizukuListenersRegistered) return
+        try {
+            Shizuku.removeBinderReceivedListener(shizukuBinderReceivedListener)
+            Shizuku.removeBinderDeadListener(shizukuBinderDeadListener)
+            Shizuku.removeRequestPermissionResultListener(shizukuPermissionListener)
+        } catch (_: Throwable) {
+        }
+        shizukuListenersRegistered = false
+    }
+
+    private fun syncKeepAliveService() {
+        if (!::prefs.isInitialized) return
+        if (prefs.keepAliveEnabled) {
+            KeepAliveService.start(this)
+        } else {
+            KeepAliveService.stop(this)
+        }
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -365,8 +423,38 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
         }
     }
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        // Safe no-op: closing MainActivity or clearing Recents must NEVER stop this daemon,
+        // tear down HudOverlayController, or unbind Shizuku SwitcherUserService.
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+            val targetThumbSize = if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL) {
+                (thumbnailCache.maxEntries / 4).coerceAtLeast(4)
+            } else {
+                (thumbnailCache.maxEntries / 2).coerceAtLeast(6)
+            }
+            val before = thumbnailCache.size()
+            thumbnailCache.trimToSize(targetThumbSize)
+            if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL && ::metadataCache.isInitialized) {
+                metadataCache.trimToSize(16)
+            }
+            Log.i(
+                VERIFY_TAG,
+                "onTrimMemory(level=$level) trimmed thumbs $before->${thumbnailCache.size()} " +
+                    "bytes=${thumbnailCache.approximateByteCount()}"
+            )
+        }
+    }
+
     override fun onDestroy() {
+        unregisterShizukuListeners()
         ShizukuBridge.removeStatusListener(shizukuConnectListener)
+        ShizukuBridge.setDaemonActive(false)
+        ShizukuBridge.unbind()
+        KeepAliveService.stop(this)
         keyDebugListener = null
         if (receiverRegistered) {
             try {
@@ -483,6 +571,7 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
             Log.i(
                 VERIFY_TAG,
                 "verify=status a11y=connected keyFilterCap=$hasKeyFilterCapability shizuku=${ShizukuBridge.getStatus()} " +
+                    "keepAlive=${KeepAliveService.isRunning} keepAlivePref=${prefs.keepAliveEnabled} " +
                     "trigger=${prefs.triggerKey.label} zeroAnim=${prefs.zeroAnimSwitch} " +
                     "restoreMs=${prefs.restoreDelayMs} thumbsEnabled=${prefs.thumbnailsEnabled} " +
                     "thumbCount=${thumbnailCache.size()} thumbBytes=${thumbnailCache.approximateByteCount()} " +

@@ -3,7 +3,10 @@ package com.snapswitch.shizuku
 import android.content.ComponentName
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
+import android.os.RemoteException
 import android.util.Log
 import com.snapswitch.BuildConfig
 import com.snapswitch.ISwitcherService
@@ -11,8 +14,15 @@ import com.snapswitch.RecentTaskInfo
 import rikka.shizuku.Shizuku
 
 /**
- * Manages the Shizuku Binder lifecycle and UserService connection.
- * Safe to call even when Shizuku is not installed, not running, or permission is denied.
+ * Manages the Shizuku UserService connection exclusively on behalf of
+ * [com.snapswitch.service.SnapSwitchAccessibilityService].
+ *
+ * Lifecycle contract:
+ * - Shizuku binder listeners are registered and owned by SnapSwitchAccessibilityService.
+ * - MainActivity only queries [getStatus] / [isShizukuRunning] / [hasPermission] and requests
+ *   permission via [requestPermission]; it NEVER binds or unbinds UserService.
+ * - Automatically rebinds SwitcherUserService with exponential backoff (500ms..30s) when
+ *   [ServiceConnection.onServiceDisconnected] or a [RemoteException] occurs.
  */
 object ShizukuBridge {
 
@@ -26,6 +36,9 @@ object ShizukuBridge {
     private const val TAG = "SnapSwitchShizuku"
     const val REQUEST_CODE_SHIZUKU = 10042
 
+    internal const val INITIAL_BACKOFF_MS = 500L
+    internal const val MAX_BACKOFF_MS = 30_000L
+
     @Volatile
     private var service: ISwitcherService? = null
 
@@ -33,9 +46,23 @@ object ShizukuBridge {
     private var isBinding: Boolean = false
 
     @Volatile
-    private var listenersRegistered: Boolean = false
+    private var daemonActive: Boolean = false
 
+    @Volatile
+    private var rebindAttempt: Int = 0
+
+    @Volatile
+    private var rebindScheduled: Boolean = false
+
+    private val mainHandler = Handler(Looper.getMainLooper())
     private val statusListeners = LinkedHashSet<(Status) -> Unit>()
+
+    private val rebindRunnable = Runnable {
+        rebindScheduled = false
+        if (daemonActive) {
+            ensureBoundIfPermitted()
+        }
+    }
 
     private val userServiceArgs: Shizuku.UserServiceArgs by lazy {
         Shizuku.UserServiceArgs(
@@ -51,11 +78,14 @@ object ShizukuBridge {
     private val serviceConnection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
             isBinding = false
+            cancelScheduledRebind()
             if (binder != null && binder.pingBinder()) {
                 service = ISwitcherService.Stub.asInterface(binder)
+                rebindAttempt = 0
                 Log.i(TAG, "SwitcherUserService bound")
             } else {
                 service = null
+                scheduleRebindWithBackoff("null_or_dead_binder")
             }
             notifyStatusChanged()
         }
@@ -63,47 +93,51 @@ object ShizukuBridge {
         override fun onServiceDisconnected(name: ComponentName?) {
             isBinding = false
             service = null
-            Log.i(TAG, "SwitcherUserService disconnected")
+            Log.w(TAG, "SwitcherUserService disconnected; scheduling backoff rebind")
             notifyStatusChanged()
+            scheduleRebindWithBackoff("onServiceDisconnected")
         }
     }
 
-    private val binderReceivedListener = Shizuku.OnBinderReceivedListener {
-        Log.i(TAG, "Shizuku binder received")
-        ensureBoundIfPermitted()
+    fun setDaemonActive(active: Boolean) {
+        daemonActive = active
+        if (active) {
+            rebindAttempt = 0
+            ensureBoundIfPermitted()
+        } else {
+            cancelScheduledRebind()
+        }
         notifyStatusChanged()
     }
 
-    private val binderDeadListener = Shizuku.OnBinderDeadListener {
-        Log.w(TAG, "Shizuku binder dead")
-        service = null
-        isBinding = false
-        notifyStatusChanged()
-    }
+    fun isDaemonActive(): Boolean = daemonActive
 
-    private val permissionResultListener = Shizuku.OnRequestPermissionResultListener { requestCode, grantResult ->
-        if (requestCode == REQUEST_CODE_SHIZUKU && grantResult == PackageManager.PERMISSION_GRANTED) {
+    fun onBinderReceived() {
+        Log.i(TAG, "Shizuku binder received (daemonActive=$daemonActive)")
+        rebindAttempt = 0
+        cancelScheduledRebind()
+        if (daemonActive) {
             ensureBoundIfPermitted()
         }
         notifyStatusChanged()
     }
 
-    fun initialize() {
-        if (!listenersRegistered) {
-            synchronized(this) {
-                if (!listenersRegistered) {
-                    try {
-                        Shizuku.addBinderReceivedListenerSticky(binderReceivedListener)
-                        Shizuku.addBinderDeadListener(binderDeadListener)
-                        Shizuku.addRequestPermissionResultListener(permissionResultListener)
-                        listenersRegistered = true
-                    } catch (t: Throwable) {
-                        Log.w(TAG, "Failed registering Shizuku listeners: ${t.message}")
-                    }
-                }
+    fun onBinderDead() {
+        Log.w(TAG, "Shizuku binder dead")
+        service = null
+        isBinding = false
+        cancelScheduledRebind()
+        notifyStatusChanged()
+    }
+
+    fun onPermissionResult(requestCode: Int, grantResult: Int) {
+        if (requestCode == REQUEST_CODE_SHIZUKU && grantResult == PackageManager.PERMISSION_GRANTED) {
+            rebindAttempt = 0
+            if (daemonActive) {
+                ensureBoundIfPermitted()
             }
         }
-        ensureBoundIfPermitted()
+        notifyStatusChanged()
     }
 
     fun addStatusListener(listener: (Status) -> Unit) {
@@ -145,7 +179,9 @@ object ShizukuBridge {
         return try {
             if (!isShizukuRunning() || Shizuku.isPreV11()) return false
             if (hasPermission()) {
-                ensureBoundIfPermitted()
+                if (daemonActive) {
+                    ensureBoundIfPermitted()
+                }
                 return true
             }
             Shizuku.requestPermission(REQUEST_CODE_SHIZUKU)
@@ -157,22 +193,26 @@ object ShizukuBridge {
     }
 
     fun ensureBoundIfPermitted() {
-        if (!hasPermission()) return
+        if (!daemonActive || !hasPermission()) return
         val existing = service
         if (existing != null && existing.asBinder().pingBinder()) return
         if (isBinding) return
 
+        cancelScheduledRebind()
         isBinding = true
         try {
             Shizuku.bindUserService(userServiceArgs, serviceConnection)
         } catch (t: Throwable) {
             isBinding = false
             Log.w(TAG, "bindUserService failed: ${t.message}")
+            scheduleRebindWithBackoff("bind_exception")
         }
         notifyStatusChanged()
     }
 
     fun unbind() {
+        cancelScheduledRebind()
+        rebindAttempt = 0
         try {
             if (isShizukuRunning()) {
                 Shizuku.unbindUserService(userServiceArgs, serviceConnection, true)
@@ -188,10 +228,11 @@ object ShizukuBridge {
         val svc = getAliveService() ?: return null
         return try {
             svc.getRecentTasks(maxCount)
+        } catch (re: RemoteException) {
+            handleRemoteFailure("getRecentTasks", re)
+            null
         } catch (t: Throwable) {
             Log.w(TAG, "Shizuku getRecentTasks failed: ${t.message}")
-            service = null
-            ensureBoundIfPermitted()
             null
         }
     }
@@ -200,6 +241,8 @@ object ShizukuBridge {
         val svc = getAliveService() ?: return
         try {
             svc.prepareZeroAnim(maxHoldMs)
+        } catch (re: RemoteException) {
+            handleRemoteFailure("prepareZeroAnim", re)
         } catch (_: Throwable) {
         }
     }
@@ -208,6 +251,8 @@ object ShizukuBridge {
         val svc = getAliveService() ?: return
         try {
             svc.cancelZeroAnim()
+        } catch (re: RemoteException) {
+            handleRemoteFailure("cancelZeroAnim", re)
         } catch (_: Throwable) {
         }
     }
@@ -222,10 +267,11 @@ object ShizukuBridge {
         val svc = getAliveService() ?: return false
         return try {
             svc.switchToApp(taskId, componentName, packageName, zeroAnim, restoreDelayMs)
+        } catch (re: RemoteException) {
+            handleRemoteFailure("switchToApp", re)
+            false
         } catch (t: Throwable) {
             Log.w(TAG, "Shizuku switchToApp failed: ${t.message}")
-            service = null
-            ensureBoundIfPermitted()
             false
         }
     }
@@ -235,6 +281,9 @@ object ShizukuBridge {
         val svc = getAliveService() ?: return null
         return try {
             svc.getTaskThumbnail(taskId, maxWidth, maxHeight)
+        } catch (re: RemoteException) {
+            handleRemoteFailure("getTaskThumbnail($taskId)", re)
+            null
         } catch (t: Throwable) {
             Log.w(TAG, "Shizuku getTaskThumbnail($taskId) failed: ${t.message}")
             null
@@ -242,19 +291,57 @@ object ShizukuBridge {
     }
 
     fun getDiagnostics(): String {
-        val svc = getAliveService() ?: return "shizuku=${getStatus()}"
+        val svc = getAliveService() ?: return "shizuku=${getStatus()} daemon=$daemonActive backoff=$rebindAttempt"
         return try {
             svc.diagnostics
+        } catch (re: RemoteException) {
+            handleRemoteFailure("getDiagnostics", re)
+            "shizuku=remote_error(${re.message})"
         } catch (t: Throwable) {
             "shizuku=error(${t.message})"
         }
     }
 
+    fun computeBackoffDelayMs(attempt: Int): Long {
+        val clampedAttempt = attempt.coerceIn(0, 10)
+        val raw = INITIAL_BACKOFF_MS shl clampedAttempt
+        return raw.coerceAtMost(MAX_BACKOFF_MS)
+    }
+
+    private fun handleRemoteFailure(op: String, re: RemoteException) {
+        Log.w(TAG, "Shizuku $op RemoteException: ${re.message}")
+        service = null
+        isBinding = false
+        notifyStatusChanged()
+        scheduleRebindWithBackoff("remote_exception:$op")
+    }
+
+    private fun scheduleRebindWithBackoff(reason: String) {
+        if (!daemonActive || !hasPermission()) return
+        if (rebindScheduled || isBinding) return
+        val delayMs = computeBackoffDelayMs(rebindAttempt)
+        rebindAttempt = (rebindAttempt + 1).coerceAtMost(10)
+        rebindScheduled = true
+        Log.i(TAG, "Scheduling SwitcherUserService rebind in ${delayMs}ms (attempt=$rebindAttempt reason=$reason)")
+        mainHandler.removeCallbacks(rebindRunnable)
+        mainHandler.postDelayed(rebindRunnable, delayMs)
+    }
+
+    private fun cancelScheduledRebind() {
+        rebindScheduled = false
+        mainHandler.removeCallbacks(rebindRunnable)
+    }
+
     private fun getAliveService(): ISwitcherService? {
         val svc = service
         if (svc != null && svc.asBinder().pingBinder()) return svc
-        service = null
-        ensureBoundIfPermitted()
+        if (svc != null) {
+            service = null
+            notifyStatusChanged()
+            scheduleRebindWithBackoff("dead_binder_ping")
+        } else if (daemonActive && !rebindScheduled) {
+            ensureBoundIfPermitted()
+        }
         return null
     }
 

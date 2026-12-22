@@ -55,6 +55,10 @@ class AppMetadataCache(context: Context, maxEntries: Int = 48) {
         return resolved
     }
 
+    fun trimToSize(maxSize: Int) {
+        cache.trimToSize(maxSize.coerceAtLeast(0))
+    }
+
     fun clear() {
         cache.evictAll()
     }

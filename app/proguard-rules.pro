@@ -21,6 +21,7 @@
 # Keep Android components declared in AndroidManifest
 -keep class com.snapswitch.SnapSwitchApp { *; }
 -keep class com.snapswitch.service.SnapSwitchAccessibilityService { *; }
+-keep class com.snapswitch.service.KeepAliveService { *; }
 -keep class com.snapswitch.ui.MainActivity { *; }
 
 # Suppress harmless warnings from hidden API reflection
@@ -30,6 +31,7 @@
 -dontwarn android.view.IWindowManager
 -dontwarn android.view.IWindowManager$Stub
 -dontwarn android.os.ServiceManager
+-dontwarn android.os.SystemProperties
 -dontwarn android.content.pm.ParceledListSlice
 -dontwarn android.window.TaskSnapshot
 -dontwarn android.graphics.GraphicBuffer
