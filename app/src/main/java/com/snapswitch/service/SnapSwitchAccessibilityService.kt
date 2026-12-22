@@ -1,6 +1,7 @@
 package com.snapswitch.service
 
 import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.AccessibilityServiceInfo
 import android.annotation.SuppressLint
 import android.app.ActivityOptions
 import android.content.BroadcastReceiver
@@ -57,8 +58,25 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
     @Volatile
     private var warmRecentsCache: List<RecentTaskInfo> = emptyList()
 
+    @Volatile
+    var hasKeyFilterCapability: Boolean = false
+        private set
+
+    @Volatile
+    var lastKeySummary: String = "Press Alt+Tab (or configured trigger) to verify key delivery"
+        private set
+
+    @Volatile
+    private var keyDebugListener: ((String) -> Unit)? = null
+
     private var pendingCapturePackage: String? = null
     private var receiverRegistered: Boolean = false
+
+    private val shizukuConnectListener: (ShizukuBridge.Status) -> Unit = { status ->
+        if (status == ShizukuBridge.Status.CONNECTED) {
+            scheduleRecentsWarmup(0L)
+        }
+    }
 
     private val captureRunnable = Runnable {
         val pkg = pendingCapturePackage ?: return@Runnable
@@ -94,10 +112,30 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
         }
     }
 
+    fun setKeyDebugListener(listener: ((String) -> Unit)?) {
+        keyDebugListener = listener
+        listener?.invoke(lastKeySummary)
+    }
+
     @SuppressLint("UnspecifiedRegisterReceiverFlag")
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
+
+        // Ensure FLAG_REQUEST_FILTER_KEY_EVENTS is active and verify capability bit
+        try {
+            val info = serviceInfo
+            if (info != null) {
+                if ((info.flags and AccessibilityServiceInfo.FLAG_REQUEST_FILTER_KEY_EVENTS) == 0) {
+                    info.flags = info.flags or AccessibilityServiceInfo.FLAG_REQUEST_FILTER_KEY_EVENTS
+                    serviceInfo = info
+                }
+                hasKeyFilterCapability =
+                    (info.capabilities and AccessibilityServiceInfo.CAPABILITY_CAN_REQUEST_FILTER_KEY_EVENTS) != 0
+            }
+        } catch (t: Throwable) {
+            Log.w(VERIFY_TAG, "serviceInfo check warning: ${t.message}")
+        }
 
         prefs = SnapSwitchPrefs(this)
         stateMachine.setTriggerKeyCode(prefs.triggerKey.keyCode)
@@ -120,6 +158,7 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
         hudController.attach()
 
         ShizukuBridge.initialize()
+        ShizukuBridge.addStatusListener(shizukuConnectListener)
         scheduleRecentsWarmup(0L)
 
         val filter = IntentFilter().apply {
@@ -133,7 +172,11 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
         }
         receiverRegistered = true
 
-        Log.i(VERIFY_TAG, "SnapSwitchAccessibilityService connected (trigger=${prefs.triggerKey.label})")
+        Log.i(
+            VERIFY_TAG,
+            "SnapSwitchAccessibilityService connected (trigger=${prefs.triggerKey.label}, " +
+                "keyFilterCap=$hasKeyFilterCapability)"
+        )
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -179,6 +222,17 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
             }
         )
 
+        // Zero-cost when MainActivity is closed; updates live key monitor only when UI listener is attached
+        val debugListener = keyDebugListener
+        if (debugListener != null) {
+            val actionName = if (action == CycleStateMachine.ACTION_DOWN) "DOWN" else "UP"
+            val keyName = KeyEvent.keyCodeToString(event.keyCode).removePrefix("KEYCODE_")
+            val summary = "$keyName $actionName (alt=${stateMachine.isAltHeld || event.isAltPressed}, " +
+                "consumed=${result.consumed}, action=${result.action::class.simpleName})"
+            lastKeySummary = summary
+            debugListener.invoke(summary)
+        }
+
         when (val act = result.action) {
             CycleStateMachine.Action.None -> Unit
 
@@ -216,6 +270,8 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
     }
 
     override fun onDestroy() {
+        ShizukuBridge.removeStatusListener(shizukuConnectListener)
+        keyDebugListener = null
         if (receiverRegistered) {
             try {
                 unregisterReceiver(verifyReceiver)

@@ -50,11 +50,20 @@ class MainActivity : Activity() {
 
     private lateinit var zeroAnimSwitch: Switch
     private lateinit var thumbnailsSwitch: Switch
+    private lateinit var keyMonitorText: TextView
 
     private val shizukuStatusListener: (ShizukuBridge.Status) -> Unit = {
         runOnUiThread {
             if (!isFinishing && !isDestroyed && ::a11yStatusBadge.isInitialized) {
                 refreshStatusIndicators()
+            }
+        }
+    }
+
+    private val keyDebugListener: (String) -> Unit = { summary ->
+        runOnUiThread {
+            if (!isFinishing && !isDestroyed && ::keyMonitorText.isInitialized) {
+                keyMonitorText.text = "Key Monitor: $summary"
             }
         }
     }
@@ -100,9 +109,16 @@ class MainActivity : Activity() {
         prefs.reload()
         refreshStatusIndicators()
         syncControlsFromPrefs()
+        SnapSwitchAccessibilityService.instance?.setKeyDebugListener(keyDebugListener)
+    }
+
+    override fun onPause() {
+        SnapSwitchAccessibilityService.instance?.setKeyDebugListener(null)
+        super.onPause()
     }
 
     override fun onDestroy() {
+        SnapSwitchAccessibilityService.instance?.setKeyDebugListener(null)
         ShizukuBridge.removeStatusListener(shizukuStatusListener)
         super.onDestroy()
     }
@@ -208,6 +224,28 @@ class MainActivity : Activity() {
 
         // Primary Preview CTA
         contentColumn.addView(buildPreviewButton())
+
+        // Compact live hardware key monitor (active only while settings screen is open)
+        keyMonitorText = TextView(this).apply {
+            text = "Key Monitor: waiting for hardware key..."
+            setTextColor(COLOR_TEXT_SECONDARY)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            typeface = Typeface.MONOSPACE
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(12).toFloat()
+                setColor(COLOR_CARD_BG)
+                setStroke(dp(1), COLOR_CARD_BORDER)
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(12)
+            }
+        }
+        contentColumn.addView(keyMonitorText)
 
         // Subtle footer hint for Key Mapper coexistence
         contentColumn.addView(
@@ -578,12 +616,20 @@ class MainActivity : Activity() {
     }
 
     private fun refreshStatusIndicators() {
-        val a11yRunning = SnapSwitchAccessibilityService.isRunning()
-        styleStatusBadge(
-            a11yStatusBadge,
-            text = if (a11yRunning) "ACTIVE" else "DISABLED",
-            ok = a11yRunning
-        )
+        val svc = SnapSwitchAccessibilityService.instance
+        when {
+            svc == null -> {
+                styleStatusBadge(a11yStatusBadge, text = "DISABLED", ok = false)
+            }
+
+            svc.hasKeyFilterCapability -> {
+                styleStatusBadge(a11yStatusBadge, text = "ACTIVE • KEYS OK", ok = true)
+            }
+
+            else -> {
+                styleStatusBadge(a11yStatusBadge, text = "RE-ENABLE A11Y", ok = false)
+            }
+        }
 
         when (ShizukuBridge.getStatus()) {
             ShizukuBridge.Status.CONNECTED -> {

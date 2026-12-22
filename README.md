@@ -10,7 +10,7 @@ Ultra-lightweight, zero-lag Windows-style **Alt+Tab** app switcher for Android t
 - **Shizuku Binder switching**: Direct `IActivityTaskManager` / `IActivityManager` reflection with `dumpsys activity recents` and `cmd activity start-activity` fallbacks + cancellable zero-animation switch.
 
 ## Quick Install on HyperOS Tablet
-1. Download [**SnapSwitch-v1.0.1-release.apk (230 KB)**](https://github.com/Duy-D3v/snapswitch/raw/main/releases/SnapSwitch-v1.0.1-release.apk) directly on your tablet and tap to install (or run `./verify-on-device.sh` via ADB / Termux `rish`).
+1. Download [**SnapSwitch-v1.0.2-release.apk (239 KB)**](https://github.com/Duy-D3v/snapswitch/raw/main/releases/SnapSwitch-v1.0.2-release.apk) directly on your tablet and tap to install (or run `./verify-on-device.sh` via ADB / Termux `rish`).
 2. Open **SnapSwitch** → tap **Accessibility** → enable **SnapSwitch** *(on HyperOS, if restricted settings appear, open App Info → top-right menu → Allow restricted settings)*.
 3. Tap **Authorize** to grant **Shizuku** permission.
 4. Tap **App Info** → enable **Display pop-up windows while running in the background** (*Other permissions*) and set **Battery saver** to **No restrictions**.

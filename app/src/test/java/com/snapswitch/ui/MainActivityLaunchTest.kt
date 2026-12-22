@@ -49,4 +49,30 @@ class MainActivityLaunchTest {
         )
         assertFalse(hud.isVisible())
     }
+
+    @Test
+    fun accessibilityConfigDeclaresKeyFilteringCapability() {
+        val app = RuntimeEnvironment.getApplication()
+        val parser = app.resources.getXml(com.snapswitch.R.xml.snapswitch_accessibility_config)
+        var foundRoot = false
+        var canFilterKeys = false
+        var canRetrieveWindow = true
+        var canTakeScreenshot = false
+        var eventType = parser.eventType
+        while (eventType != org.xmlpull.v1.XmlPullParser.END_DOCUMENT) {
+            if (eventType == org.xmlpull.v1.XmlPullParser.START_TAG && parser.name == "accessibility-service") {
+                foundRoot = true
+                val ns = "http://schemas.android.com/apk/res/android"
+                canFilterKeys = parser.getAttributeBooleanValue(ns, "canRequestFilterKeyEvents", false)
+                canRetrieveWindow = parser.getAttributeBooleanValue(ns, "canRetrieveWindowContent", true)
+                canTakeScreenshot = parser.getAttributeBooleanValue(ns, "canTakeScreenshot", false)
+                break
+            }
+            eventType = parser.next()
+        }
+        assertTrue("accessibility-service root tag missing", foundRoot)
+        assertTrue("canRequestFilterKeyEvents MUST be true for onKeyEvent()", canFilterKeys)
+        assertFalse("canRetrieveWindowContent MUST be false for zero lag", canRetrieveWindow)
+        assertTrue("canTakeScreenshot MUST be true for preview thumbnails", canTakeScreenshot)
+    }
 }
