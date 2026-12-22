@@ -1,0 +1,799 @@
+package com.snapswitch.ui
+
+import android.app.Activity
+import android.content.Intent
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.net.Uri
+import android.os.Bundle
+import android.provider.Settings
+import android.util.Log
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.view.WindowInsetsController
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.Switch
+import android.widget.TextView
+import android.widget.Toast
+import com.snapswitch.BuildConfig
+import com.snapswitch.core.SnapSwitchPrefs
+import com.snapswitch.core.TriggerKey
+import com.snapswitch.service.SnapSwitchAccessibilityService
+import com.snapswitch.shizuku.ShizukuBridge
+import kotlin.math.roundToInt
+
+/**
+ * Minimalist dark Settings UI built purely with Android Views (zero Compose/Material3/AppCompat).
+ */
+class MainActivity : Activity() {
+
+    private lateinit var prefs: SnapSwitchPrefs
+    private var density: Float = 1f
+
+    private lateinit var a11yStatusBadge: TextView
+    private lateinit var shizukuStatusBadge: TextView
+    private lateinit var shizukuActionBtn: TextView
+
+    private val triggerOptionViews = LinkedHashMap<TriggerKey, TextView>()
+    private val delayOptionViews = LinkedHashMap<Int, TextView>()
+    private val maxAppsOptionViews = LinkedHashMap<Int, TextView>()
+
+    private lateinit var zeroAnimSwitch: Switch
+    private lateinit var thumbnailsSwitch: Switch
+
+    private val shizukuStatusListener: (ShizukuBridge.Status) -> Unit = {
+        runOnUiThread { refreshStatusIndicators() }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        density = resources.displayMetrics.density
+        prefs = SnapSwitchPrefs(this)
+
+        configureSystemBars()
+        setContentView(buildContentView())
+
+        ShizukuBridge.initialize()
+        ShizukuBridge.addStatusListener(shizukuStatusListener)
+
+        handleVerifyIntentIfPresent(intent)
+    }
+
+    override fun onNewIntent(intent: Intent?) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleVerifyIntentIfPresent(intent)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        prefs.reload()
+        refreshStatusIndicators()
+        syncControlsFromPrefs()
+    }
+
+    override fun onDestroy() {
+        ShizukuBridge.removeStatusListener(shizukuStatusListener)
+        super.onDestroy()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun configureSystemBars() {
+        if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+            window.statusBarColor = COLOR_BG
+            window.navigationBarColor = COLOR_BG
+        }
+        window.insetsController?.setSystemBarsAppearance(
+            0,
+            WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
+                WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+        )
+    }
+
+    private fun handleVerifyIntentIfPresent(intent: Intent?) {
+        val verifyMode = intent?.getStringExtra(SnapSwitchAccessibilityService.EXTRA_VERIFY)
+            ?: intent?.getStringExtra(SnapSwitchAccessibilityService.EXTRA_MODE)
+            ?: return
+
+        val svc = SnapSwitchAccessibilityService.instance
+        if (svc != null) {
+            svc.handleVerifyCommand(verifyMode)
+        } else {
+            val winAnim = Settings.Global.getString(contentResolver, Settings.Global.WINDOW_ANIMATION_SCALE)
+            val transAnim = Settings.Global.getString(contentResolver, Settings.Global.TRANSITION_ANIMATION_SCALE)
+            Log.i(
+                SnapSwitchAccessibilityService.VERIFY_TAG,
+                "verify=$verifyMode a11y=disabled shizuku=${ShizukuBridge.getStatus()} " +
+                    "winAnim=$winAnim transAnim=$transAnim diag=[${ShizukuBridge.getDiagnostics()}]"
+            )
+            if (verifyMode.equals("recents", ignoreCase = true)) {
+                Thread {
+                    val tasks = ShizukuBridge.getRecentTasks(prefs.maxApps).orEmpty()
+                    Log.i(
+                        SnapSwitchAccessibilityService.VERIFY_TAG,
+                        "verify=recents source=shizuku_from_activity count=${tasks.size}"
+                    )
+                    tasks.forEachIndexed { idx, task ->
+                        Log.i(
+                            SnapSwitchAccessibilityService.VERIFY_TAG,
+                            "  recent[$idx] taskId=${task.taskId} pkg=${task.packageName} cmp=${task.componentName}"
+                        )
+                    }
+                }.start()
+            }
+        }
+    }
+
+    private fun buildContentView(): View {
+        val scroll = ScrollView(this).apply {
+            setBackgroundColor(COLOR_BG)
+            isFillViewport = true
+            overScrollMode = View.OVER_SCROLL_NEVER
+        }
+
+        val outer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(dp(20), dp(28), dp(20), dp(36))
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        // Constrain max width cleanly for landscape tablets
+        val contentColumn = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            val maxWidth = minOf(resources.displayMetrics.widthPixels - dp(40), dp(640))
+            layoutParams = LinearLayout.LayoutParams(maxWidth, ViewGroup.LayoutParams.WRAP_CONTENT)
+        }
+
+        // Header
+        contentColumn.addView(buildHeader())
+
+        // Section 1: System Status & Permissions
+        contentColumn.addView(sectionLabel("SYSTEM STATUS & PERMISSIONS"))
+        contentColumn.addView(buildStatusCard())
+
+        // Section 2: Switcher Behavior
+        contentColumn.addView(sectionLabel("SWITCHER BEHAVIOR"))
+        contentColumn.addView(buildBehaviorCard())
+
+        // Primary Preview CTA
+        contentColumn.addView(buildPreviewButton())
+
+        // Subtle footer hint for Key Mapper coexistence
+        contentColumn.addView(
+            TextView(this).apply {
+                text = "Key Mapper compatible: Alt+C/T/G/E/Y/F4 pass through untouched. Disable any conflicting Alt+Tab rule in Key Mapper."
+                setTextColor(COLOR_TEXT_MUTED)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                setLineSpacing(dp(3).toFloat(), 1f)
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    topMargin = dp(16)
+                }
+            }
+        )
+
+        outer.addView(contentColumn)
+        scroll.addView(outer)
+        return scroll
+    }
+
+    private fun buildHeader(): View {
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = dp(20)
+            }
+
+            addView(
+                TextView(this@MainActivity).apply {
+                    text = "SnapSwitch"
+                    setTextColor(COLOR_TEXT_PRIMARY)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 26f)
+                    typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                }
+            )
+            addView(
+                TextView(this@MainActivity).apply {
+                    text = "Zero-lag Alt+Tab switcher  •  v${BuildConfig.VERSION_NAME}"
+                    setTextColor(COLOR_TEXT_SECONDARY)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply { topMargin = dp(4) }
+                }
+            )
+        }
+    }
+
+    private fun buildStatusCard(): View {
+        val card = createCardContainer()
+
+        // Row 1: Accessibility Service
+        a11yStatusBadge = createStatusBadge()
+        card.addView(
+            createActionRow(
+                title = "Accessibility Service",
+                subtitle = "Captures hardware Alt+Tab & displays HUD",
+                badge = a11yStatusBadge,
+                buttonText = "Accessibility",
+                onClick = { openAccessibilitySettings() }
+            )
+        )
+        card.addView(createDivider())
+
+        // Row 2: Shizuku Bridge
+        shizukuStatusBadge = createStatusBadge()
+        val (shizukuRow, shizukuBtn) = createActionRowWithButtonRef(
+            title = "Shizuku Binder Service",
+            subtitle = "Instant task switching & real recents (non-root)",
+            badge = shizukuStatusBadge,
+            buttonText = "Authorize",
+            onClick = { handleShizukuAction() }
+        )
+        shizukuActionBtn = shizukuBtn
+        card.addView(shizukuRow)
+        card.addView(createDivider())
+
+        // Row 3: HyperOS Permissions & Battery
+        card.addView(
+            createActionRow(
+                title = "HyperOS Pop-up & Battery",
+                subtitle = "Allow \"Display pop-up windows in background\" & set Battery to No restrictions",
+                badge = null,
+                buttonText = "App Info",
+                onClick = { openAppInfoSettings() }
+            )
+        )
+
+        return card
+    }
+
+    private fun buildBehaviorCard(): View {
+        val card = createCardContainer()
+
+        // 1. Trigger Key
+        card.addView(
+            settingBlockTitle(
+                "Trigger Shortcut",
+                "Switch to Alt+Grave or Alt+Q if HyperOS intercepts Alt+Tab"
+            )
+        )
+        card.addView(buildTriggerSelector())
+        card.addView(createDivider())
+
+        // 2. Zero-Anim Switch
+        zeroAnimSwitch = createSwitch(prefs.zeroAnimSwitch) { checked ->
+            prefs.setZeroAnimSwitch(checked)
+        }
+        card.addView(
+            createToggleRow(
+                title = "Zero-Animation Switch",
+                subtitle = "Temporarily zeroes window & transition scales for instant switching",
+                toggle = zeroAnimSwitch
+            )
+        )
+        card.addView(createDivider())
+
+        // 3. Restore Delay
+        card.addView(
+            settingBlockTitle(
+                "Animation Restore Delay",
+                "Delay before restoring original system animation scales"
+            )
+        )
+        card.addView(buildRestoreDelaySelector())
+        card.addView(createDivider())
+
+        // 4. Live Thumbnails
+        thumbnailsSwitch = createSwitch(prefs.thumbnailsEnabled) { checked ->
+            prefs.setThumbnailsEnabled(checked)
+        }
+        card.addView(
+            createToggleRow(
+                title = "Live Preview Thumbnails",
+                subtitle = "Event-driven RGB_565 cache (< 2 MB RAM). Disable for icon-only mode",
+                toggle = thumbnailsSwitch
+            )
+        )
+        card.addView(createDivider())
+
+        // 5. Max Apps
+        card.addView(
+            settingBlockTitle(
+                "Max Apps in HUD",
+                "Maximum number of recent apps displayed in the horizontal strip"
+            )
+        )
+        card.addView(buildMaxAppsSelector())
+
+        return card
+    }
+
+    private fun buildTriggerSelector(): View {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(10) }
+        }
+        triggerOptionViews.clear()
+        TriggerKey.entries.forEachIndexed { idx, key ->
+            val pill = createSegmentPill(key.label) {
+                prefs.setTriggerKey(key)
+                updateTriggerSelection()
+            }
+            val lp = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                if (idx < TriggerKey.entries.lastIndex) marginEnd = dp(8)
+            }
+            pill.layoutParams = lp
+            triggerOptionViews[key] = pill
+            row.addView(pill)
+        }
+        updateTriggerSelection()
+        return row
+    }
+
+    private fun buildRestoreDelaySelector(): View {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(10) }
+        }
+        delayOptionViews.clear()
+        SnapSwitchPrefs.RESTORE_DELAY_OPTIONS.forEachIndexed { idx, delay ->
+            val pill = createSegmentPill("${delay}ms") {
+                prefs.setRestoreDelayMs(delay)
+                updateDelaySelection()
+            }
+            val lp = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                if (idx < SnapSwitchPrefs.RESTORE_DELAY_OPTIONS.lastIndex) marginEnd = dp(8)
+            }
+            pill.layoutParams = lp
+            delayOptionViews[delay] = pill
+            row.addView(pill)
+        }
+        updateDelaySelection()
+        return row
+    }
+
+    private fun buildMaxAppsSelector(): View {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(10) }
+        }
+        maxAppsOptionViews.clear()
+        SnapSwitchPrefs.MAX_APPS_OPTIONS.forEachIndexed { idx, count ->
+            val pill = createSegmentPill("$count apps") {
+                prefs.setMaxApps(count)
+                updateMaxAppsSelection()
+            }
+            val lp = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                if (idx < SnapSwitchPrefs.MAX_APPS_OPTIONS.lastIndex) marginEnd = dp(8)
+            }
+            pill.layoutParams = lp
+            maxAppsOptionViews[count] = pill
+            row.addView(pill)
+        }
+        updateMaxAppsSelection()
+        return row
+    }
+
+    private fun buildPreviewButton(): View {
+        return TextView(this).apply {
+            text = "Preview Overlay Now"
+            gravity = Gravity.CENTER
+            setTextColor(COLOR_BG)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            setPadding(dp(20), dp(14), dp(20), dp(14))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(14).toFloat()
+                setColor(Color.WHITE)
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(20)
+            }
+            setOnClickListener {
+                val svc = SnapSwitchAccessibilityService.instance
+                if (svc != null) {
+                    svc.triggerPreviewOverlay()
+                } else {
+                    Toast.makeText(
+                        this@MainActivity,
+                        "Enable SnapSwitch Accessibility Service first",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }
+        }
+    }
+
+    private fun refreshStatusIndicators() {
+        val a11yRunning = SnapSwitchAccessibilityService.isRunning()
+        styleStatusBadge(
+            a11yStatusBadge,
+            text = if (a11yRunning) "ACTIVE" else "DISABLED",
+            ok = a11yRunning
+        )
+
+        when (ShizukuBridge.getStatus()) {
+            ShizukuBridge.Status.CONNECTED -> {
+                styleStatusBadge(shizukuStatusBadge, "CONNECTED", ok = true)
+                shizukuActionBtn.text = "Ready"
+            }
+
+            ShizukuBridge.Status.BINDING -> {
+                styleStatusBadge(shizukuStatusBadge, "BINDING", ok = true)
+                shizukuActionBtn.text = "Reconnect"
+            }
+
+            ShizukuBridge.Status.PERMISSION_REQUIRED -> {
+                styleStatusBadge(shizukuStatusBadge, "GRANT NEEDED", ok = false)
+                shizukuActionBtn.text = "Authorize"
+            }
+
+            ShizukuBridge.Status.NOT_RUNNING -> {
+                styleStatusBadge(shizukuStatusBadge, "NOT RUNNING", ok = false)
+                shizukuActionBtn.text = "Open Shizuku"
+            }
+        }
+    }
+
+    private fun syncControlsFromPrefs() {
+        zeroAnimSwitch.isChecked = prefs.zeroAnimSwitch
+        thumbnailsSwitch.isChecked = prefs.thumbnailsEnabled
+        updateTriggerSelection()
+        updateDelaySelection()
+        updateMaxAppsSelection()
+    }
+
+    private fun updateTriggerSelection() {
+        val selected = prefs.triggerKey
+        for ((key, view) in triggerOptionViews) {
+            styleSegmentPill(view, key == selected)
+        }
+    }
+
+    private fun updateDelaySelection() {
+        val selected = prefs.restoreDelayMs
+        for ((value, view) in delayOptionViews) {
+            styleSegmentPill(view, value == selected)
+        }
+    }
+
+    private fun updateMaxAppsSelection() {
+        val selected = prefs.maxApps
+        for ((value, view) in maxAppsOptionViews) {
+            styleSegmentPill(view, value == selected)
+        }
+    }
+
+    private fun openAccessibilitySettings() {
+        try {
+            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+        } catch (_: Throwable) {
+            Toast.makeText(this, "Could not open Accessibility Settings", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun handleShizukuAction() {
+        if (ShizukuBridge.isShizukuRunning()) {
+            if (!ShizukuBridge.hasPermission()) {
+                ShizukuBridge.requestPermission()
+            } else {
+                ShizukuBridge.ensureBoundIfPermitted()
+                Toast.makeText(this, "Shizuku service connected", Toast.LENGTH_SHORT).show()
+            }
+        } else {
+            val shizukuLaunch = packageManager.getLaunchIntentForPackage("moe.shizuku.privileged.api")
+            if (shizukuLaunch != null) {
+                startActivity(shizukuLaunch)
+            } else {
+                Toast.makeText(this, "Install and start Shizuku first", Toast.LENGTH_SHORT).show()
+            }
+        }
+        refreshStatusIndicators()
+    }
+
+    private fun openAppInfoSettings() {
+        try {
+            val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                data = Uri.fromParts("package", packageName, null)
+            }
+            startActivity(intent)
+        } catch (_: Throwable) {
+            Toast.makeText(this, "Could not open App Info", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Minimal View Helpers
+    // -------------------------------------------------------------------------
+
+    private fun sectionLabel(title: String): TextView {
+        return TextView(this).apply {
+            text = title
+            setTextColor(COLOR_TEXT_MUTED)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            letterSpacing = 0.08f
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(16)
+                bottomMargin = dp(8)
+                marginStart = dp(4)
+            }
+        }
+    }
+
+    private fun createCardContainer(): LinearLayout {
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(14), dp(16), dp(14))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(18).toFloat()
+                setColor(COLOR_CARD_BG)
+                setStroke(dp(1), COLOR_CARD_BORDER)
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+    }
+
+    private fun createDivider(): View {
+        return View(this).apply {
+            setBackgroundColor(COLOR_DIVIDER)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(1)
+            ).apply {
+                topMargin = dp(14)
+                bottomMargin = dp(14)
+            }
+        }
+    }
+
+    private fun createActionRow(
+        title: String,
+        subtitle: String,
+        badge: TextView?,
+        buttonText: String,
+        onClick: () -> Unit
+    ): View = createActionRowWithButtonRef(title, subtitle, badge, buttonText, onClick).first
+
+    private fun createActionRowWithButtonRef(
+        title: String,
+        subtitle: String,
+        badge: TextView?,
+        buttonText: String,
+        onClick: () -> Unit
+    ): Pair<View, TextView> {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        val textCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(12)
+            }
+        }
+
+        val titleRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+
+        titleRow.addView(
+            TextView(this).apply {
+                text = title
+                setTextColor(COLOR_TEXT_PRIMARY)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            }
+        )
+        if (badge != null) {
+            titleRow.addView(badge)
+        }
+        textCol.addView(titleRow)
+
+        textCol.addView(
+            TextView(this).apply {
+                text = subtitle
+                setTextColor(COLOR_TEXT_SECONDARY)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(3) }
+            }
+        )
+
+        val btn = TextView(this).apply {
+            text = buttonText
+            setTextColor(COLOR_TEXT_PRIMARY)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(10).toFloat()
+                setColor(COLOR_BUTTON_BG)
+                setStroke(dp(1), COLOR_CARD_BORDER)
+            }
+            setOnClickListener { onClick() }
+        }
+
+        row.addView(textCol)
+        row.addView(btn)
+        return row to btn
+    }
+
+    private fun createToggleRow(title: String, subtitle: String, toggle: Switch): View {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+            setOnClickListener { toggle.isChecked = !toggle.isChecked }
+        }
+
+        val textCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(12)
+            }
+        }
+        textCol.addView(
+            TextView(this).apply {
+                text = title
+                setTextColor(COLOR_TEXT_PRIMARY)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            }
+        )
+        textCol.addView(
+            TextView(this).apply {
+                text = subtitle
+                setTextColor(COLOR_TEXT_SECONDARY)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(3) }
+            }
+        )
+
+        row.addView(textCol)
+        row.addView(toggle)
+        return row
+    }
+
+    private fun settingBlockTitle(title: String, subtitle: String): View {
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(
+                TextView(this@MainActivity).apply {
+                    text = title
+                    setTextColor(COLOR_TEXT_PRIMARY)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+                    typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                }
+            )
+            addView(
+                TextView(this@MainActivity).apply {
+                    text = subtitle
+                    setTextColor(COLOR_TEXT_SECONDARY)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply { topMargin = dp(2) }
+                }
+            )
+        }
+    }
+
+    private fun createSwitch(initial: Boolean, onChange: (Boolean) -> Unit): Switch {
+        return Switch(this).apply {
+            isChecked = initial
+            setOnCheckedChangeListener { _, checked -> onChange(checked) }
+        }
+    }
+
+    private fun createStatusBadge(): TextView {
+        return TextView(this).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            setPadding(dp(7), dp(2), dp(7), dp(2))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { marginStart = dp(8) }
+        }
+    }
+
+    private fun styleStatusBadge(badge: TextView, text: String, ok: Boolean) {
+        badge.text = text
+        badge.setTextColor(if (ok) COLOR_OK_TEXT else COLOR_WARN_TEXT)
+        badge.background = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(6).toFloat()
+            setColor(if (ok) COLOR_OK_BG else COLOR_WARN_BG)
+        }
+    }
+
+    private fun createSegmentPill(label: String, onClick: () -> Unit): TextView {
+        return TextView(this).apply {
+            text = label
+            gravity = Gravity.CENTER
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+            setOnClickListener { onClick() }
+        }
+    }
+
+    private fun styleSegmentPill(view: TextView, selected: Boolean) {
+        view.setTextColor(if (selected) COLOR_BG else COLOR_TEXT_SECONDARY)
+        view.background = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(10).toFloat()
+            setColor(if (selected) Color.WHITE else COLOR_BUTTON_BG)
+            if (!selected) setStroke(dp(1), COLOR_CARD_BORDER)
+        }
+    }
+
+    private fun dp(value: Int): Int = (value * density).roundToInt()
+
+    companion object {
+        private const val COLOR_BG = 0xFF0E1014.toInt()
+        private const val COLOR_CARD_BG = 0xFF171A21.toInt()
+        private const val COLOR_CARD_BORDER = 0x26FFFFFF
+        private const val COLOR_DIVIDER = 0x16FFFFFF
+        private const val COLOR_BUTTON_BG = 0xFF222630.toInt()
+        private const val COLOR_TEXT_PRIMARY = 0xF5FFFFFF.toInt()
+        private const val COLOR_TEXT_SECONDARY = 0x99FFFFFF.toInt()
+        private const val COLOR_TEXT_MUTED = 0x66FFFFFF
+        private const val COLOR_OK_BG = 0x2A34D399
+        private const val COLOR_OK_TEXT = 0xFF34D399.toInt()
+        private const val COLOR_WARN_BG = 0x2AFBBF24
+        private const val COLOR_WARN_TEXT = 0xFFFBBF24.toInt()
+    }
+}

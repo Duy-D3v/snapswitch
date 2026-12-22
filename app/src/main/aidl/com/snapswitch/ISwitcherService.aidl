@@ -1,0 +1,20 @@
+package com.snapswitch;
+
+import com.snapswitch.RecentTaskInfo;
+
+interface ISwitcherService {
+    // Shizuku UserService standard destroy transaction code
+    void destroy() = 16777114;
+
+    List<RecentTaskInfo> getRecentTasks(int maxCount) = 1;
+
+    boolean switchToApp(
+        int taskId,
+        String componentName,
+        String packageName,
+        boolean zeroAnim,
+        int restoreDelayMs
+    ) = 2;
+
+    String getDiagnostics() = 3;
+}

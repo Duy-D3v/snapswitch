@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">SnapSwitch</string>
+    <string name="accessibility_service_description">Intercepts physical keyboard Alt+Tab shortcuts, renders the glassmorphic switcher HUD, and captures lightweight app preview thumbnails.</string>
+</resources>

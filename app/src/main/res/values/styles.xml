@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.SnapSwitch" parent="@android:style/Theme.DeviceDefault.NoActionBar">
+        <item name="android:windowBackground">#FF0E1014</item>
+        <item name="android:statusBarColor">#FF0E1014</item>
+        <item name="android:navigationBarColor">#FF0E1014</item>
+        <item name="android:colorAccent">#FFFFFFFF</item>
+    </style>
+</resources>
