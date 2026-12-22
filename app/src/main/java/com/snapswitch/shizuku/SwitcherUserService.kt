@@ -8,6 +8,7 @@ import android.content.Context
 import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
+import android.os.SystemClock
 import android.provider.Settings
 import android.util.Log
 import androidx.annotation.Keep
@@ -17,6 +18,7 @@ import com.snapswitch.core.RecentsParser
 import org.lsposed.hiddenapibypass.HiddenApiBypass
 import java.io.BufferedReader
 import java.io.InputStreamReader
+import java.lang.reflect.Method
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
@@ -24,8 +26,18 @@ import kotlin.system.exitProcess
 
 /**
  * Privileged Shizuku UserService running in shell UID (2000).
- * Uses direct Binder reflection into IActivityTaskManager / IActivityManager
- * with automatic fallback to `dumpsys activity recents` and `cmd activity start-activity`.
+ *
+ * Sub-50ms switching design:
+ * - Caches IActivityTaskManager, IActivityManager, IWindowManager Binder proxies and
+ *   reflected Method handles ONCE at startup (zero reflection/lookup overhead on switch).
+ * - Uses direct IWindowManager.getAnimationScales / setAnimationScales Binder IPC (~0.5ms)
+ *   instead of spawning `settings` subprocesses (~160ms).
+ * - Supports `oneway prepareZeroAnim()` on HUD open so animation scales are ALREADY 0
+ *   before Alt is released.
+ * - Switches via cached `moveTaskToFront` -> `startActivityFromRecents` Binder IPC (~2-10ms),
+ *   falling back to `cmd activity start-activity` only if Binder fails or taskId <= 0.
+ * - Fetches full recent task list using RECENT_WITH_EXCLUDED + baseActivity extraction +
+ *   automatic `dumpsys activity recents` supplement if Binder returns fewer tasks than requested.
  */
 @Keep
 class SwitcherUserService : ISwitcherService.Stub {
@@ -38,29 +50,45 @@ class SwitcherUserService : ISwitcherService.Stub {
     }
 
     private var restoreFuture: ScheduledFuture<*>? = null
-    private var savedWindowScale: String? = null
-    private var savedTransitionScale: String? = null
+    private var savedScales: FloatArray? = null
+    private var savedWindowScaleStr: String? = null
+    private var savedTransitionScaleStr: String? = null
     private var animZeroedByUs: Boolean = false
+    private var animZeroedViaWm: Boolean = false
 
-    @Volatile
-    private var lastRecentsSource: String = "none"
+    // Cached Binder proxies & Method handles (zero reflection overhead on hot path)
+    @Volatile private var atmService: Any? = null
+    @Volatile private var atmMoveTaskMethod: Method? = null
+    @Volatile private var atmStartFromRecentsMethod: Method? = null
+    @Volatile private var atmGetRecentTasksMethod: Method? = null
 
-    @Volatile
-    private var lastSwitchMethod: String = "none"
+    @Volatile private var amService: Any? = null
+    @Volatile private var amMoveTaskMethod: Method? = null
+    @Volatile private var amGetRecentTasksMethod: Method? = null
+
+    @Volatile private var wmService: Any? = null
+    @Volatile private var wmGetAnimScalesMethod: Method? = null
+    @Volatile private var wmSetAnimScalesMethod: Method? = null
+
+    private val noAnimOptionsBundle: Bundle by lazy { createNoAnimOptionsBundle() }
+
+    @Volatile private var lastRecentsSource: String = "none"
+    @Volatile private var lastSwitchMethod: String = "none"
+    @Volatile private var lastSwitchMs: Long = -1L
 
     @Keep
     constructor() : super() {
         this.appContext = null
-        initHiddenApiBypass()
+        initRuntime()
     }
 
     @Keep
     constructor(context: Context) : super() {
         this.appContext = context.applicationContext ?: context
-        initHiddenApiBypass()
+        initRuntime()
     }
 
-    private fun initHiddenApiBypass() {
+    private fun initRuntime() {
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 HiddenApiBypass.addHiddenApiExemptions("")
@@ -68,6 +96,7 @@ class SwitcherUserService : ISwitcherService.Stub {
         } catch (t: Throwable) {
             Log.w(TAG, "HiddenApiBypass init warning: ${t.message}")
         }
+        cacheSystemServices()
     }
 
     override fun destroy() {
@@ -76,28 +105,44 @@ class SwitcherUserService : ISwitcherService.Stub {
         exitProcess(0)
     }
 
-    override fun getRecentTasks(maxCount: Int): List<RecentTaskInfo> {
-        val target = maxCount.coerceIn(1, 20)
+    override fun prepareZeroAnim(maxHoldMs: Int) {
+        beginZeroAnimWindow(maxHoldMs.coerceIn(1000, 15000))
+    }
 
-        // Primary: Binder reflection into IActivityTaskManager / IActivityManager
+    override fun cancelZeroAnim() {
+        restoreAnimationsImmediately()
+    }
+
+    override fun getRecentTasks(maxCount: Int): List<RecentTaskInfo> {
+        val target = maxCount.coerceIn(1, 30)
+
+        // Primary: Cached Binder IPC with RECENT_WITH_EXCLUDED
         val binderTasks = fetchRecentTasksViaBinder(target)
-        if (binderTasks.isNotEmpty()) {
+
+        // If Binder returned enough tasks, return immediately (~1-2ms)
+        if (binderTasks.size >= target) {
             lastRecentsSource = "binder"
             return binderTasks
         }
 
-        // Fallback: Parse `dumpsys activity recents`
+        // Supplement with `dumpsys activity recents` if Binder returned fewer tasks
+        // (handles HyperOS/MIUI Binder filtering or multi-user/freeform tasks)
         val dumpsysOut = runShellCommand(arrayOf("dumpsys", "activity", "recents"))
         if (!dumpsysOut.isNullOrBlank()) {
-            val parsed = RecentsParser.parse(dumpsysOut, target)
-            if (parsed.isNotEmpty()) {
+            val dumpsysTasks = RecentsParser.parse(dumpsysOut, target)
+            if (binderTasks.isEmpty() && dumpsysTasks.isNotEmpty()) {
                 lastRecentsSource = "dumpsys"
-                return parsed
+                return dumpsysTasks
+            }
+            if (dumpsysTasks.isNotEmpty()) {
+                val merged = mergeUniqueTasks(binderTasks, dumpsysTasks, target)
+                lastRecentsSource = if (merged.size > binderTasks.size) "binder+dumpsys" else "binder"
+                return merged
             }
         }
 
-        lastRecentsSource = "empty"
-        return emptyList()
+        lastRecentsSource = if (binderTasks.isNotEmpty()) "binder" else "empty"
+        return binderTasks
     }
 
     override fun switchToApp(
@@ -107,86 +152,101 @@ class SwitcherUserService : ISwitcherService.Stub {
         zeroAnim: Boolean,
         restoreDelayMs: Int
     ): Boolean {
+        val t0 = SystemClock.elapsedRealtime()
         val pkg = packageName.orEmpty().trim()
         val cmp = componentName.orEmpty().trim()
 
         if (zeroAnim) {
-            beginZeroAnimWindow(restoreDelayMs.coerceIn(100, 1500))
+            beginZeroAnimWindow(restoreDelayMs.coerceIn(30, 1500))
         }
 
-        // Primary: moveTaskToFront via IActivityTaskManager / IActivityManager Binder reflection
+        // Primary: cached moveTaskToFront via IActivityTaskManager / IActivityManager (~1-4ms)
         if (taskId > 0 && moveTaskToFrontViaBinder(taskId)) {
             lastSwitchMethod = "binder:moveTaskToFront"
+            lastSwitchMs = SystemClock.elapsedRealtime() - t0
             return true
         }
 
-        // Fallback 1: cmd activity start-activity -n <component>
+        // Secondary: cached startActivityFromRecents via IActivityTaskManager (~2-8ms, works for cold/evicted tasks)
+        if (taskId > 0 && startActivityFromRecentsViaBinder(taskId)) {
+            lastSwitchMethod = "binder:startFromRecents"
+            lastSwitchMs = SystemClock.elapsedRealtime() - t0
+            return true
+        }
+
+        // Tertiary fallback: cmd activity start-activity -n <component>
         if (cmp.isNotBlank() && cmp.contains('/')) {
             if (startComponentViaCmd(cmp)) {
                 lastSwitchMethod = "cmd:component"
+                lastSwitchMs = SystemClock.elapsedRealtime() - t0
                 return true
             }
         }
 
-        // Fallback 2: resolve main launcher activity via cmd package resolve-activity --brief <pkg>
+        // Last resort: resolve main launcher activity
         if (pkg.isNotBlank()) {
             val resolved = resolveLauncherComponentViaCmd(pkg)
             if (!resolved.isNullOrBlank() && startComponentViaCmd(resolved)) {
                 lastSwitchMethod = "cmd:resolved"
+                lastSwitchMs = SystemClock.elapsedRealtime() - t0
                 return true
             }
         }
 
         lastSwitchMethod = "failed"
+        lastSwitchMs = SystemClock.elapsedRealtime() - t0
         return false
     }
 
     override fun getDiagnostics(): String {
-        val winScale = readGlobalSetting(KEY_WINDOW_ANIM)
-        val transScale = readGlobalSetting(KEY_TRANSITION_ANIM)
+        val wmScales = readAnimationScalesViaWm()?.joinToString(",") { "%.1f".format(it) } ?: "n/a"
         return "uid=${android.os.Process.myUid()} sdk=${Build.VERSION.SDK_INT} " +
-            "lastRecents=$lastRecentsSource lastSwitch=$lastSwitchMethod " +
-            "winAnim=$winScale transAnim=$transScale animZeroed=$animZeroedByUs"
+            "recents=$lastRecentsSource switch=$lastSwitchMethod(${lastSwitchMs}ms) " +
+            "wm=${wmService != null} scales=[$wmScales] zeroed=$animZeroedByUs"
     }
 
     // -------------------------------------------------------------------------
-    // Primary Binder Reflection: getRecentTasks
+    // One-Time Binder Proxy & Reflection Caching
     // -------------------------------------------------------------------------
 
-    @SuppressLint("PrivateApi")
-    private fun fetchRecentTasksViaBinder(maxCount: Int): List<RecentTaskInfo> {
-        val fetchLimit = (maxCount * 3).coerceAtLeast(24)
-
-        // 1. Try IActivityTaskManager (Android 10–16)
-        try {
-            val atm = getActivityTaskManagerService()
-            if (atm != null) {
-                val rawList = invokeGetRecentTasks(atm, fetchLimit)
-                val mapped = mapAndroidRecentTasks(rawList, maxCount)
-                if (mapped.isNotEmpty()) return mapped
-            }
-        } catch (t: Throwable) {
-            Log.w(TAG, "IActivityTaskManager.getRecentTasks failed: ${t.message}")
+    @SuppressLint("PrivateApi", "BlockedPrivateApi")
+    private fun cacheSystemServices() {
+        // 1. IActivityTaskManager
+        val atm = resolveActivityTaskManagerService()
+        if (atm != null) {
+            atmService = atm
+            atmMoveTaskMethod = findMoveTaskToFrontMethod(atm)
+            atmStartFromRecentsMethod = findStartActivityFromRecentsMethod(atm)
+            atmGetRecentTasksMethod = findGetRecentTasksMethod(atm)
         }
 
-        // 2. Try IActivityManager fallback
-        try {
-            val am = getActivityManagerService()
-            if (am != null) {
-                val rawList = invokeGetRecentTasks(am, fetchLimit)
-                val mapped = mapAndroidRecentTasks(rawList, maxCount)
-                if (mapped.isNotEmpty()) return mapped
-            }
-        } catch (t: Throwable) {
-            Log.w(TAG, "IActivityManager.getRecentTasks failed: ${t.message}")
+        // 2. IActivityManager
+        val am = resolveActivityManagerService()
+        if (am != null) {
+            amService = am
+            amMoveTaskMethod = findMoveTaskToFrontMethod(am)
+            amGetRecentTasksMethod = findGetRecentTasksMethod(am)
         }
 
-        return emptyList()
+        // 3. IWindowManager (for ~0.5ms animation scale control)
+        val wm = resolveWindowManagerService()
+        if (wm != null) {
+            wmService = wm
+            wmGetAnimScalesMethod = try {
+                wm.javaClass.getMethod("getAnimationScales")
+            } catch (_: Throwable) {
+                null
+            }
+            wmSetAnimScalesMethod = try {
+                wm.javaClass.getMethod("setAnimationScales", FloatArray::class.java)
+            } catch (_: Throwable) {
+                null
+            }
+        }
     }
 
     @SuppressLint("PrivateApi", "BlockedPrivateApi")
-    private fun getActivityTaskManagerService(): Any? {
-        // Attempt ActivityTaskManager.getService() first
+    private fun resolveActivityTaskManagerService(): Any? {
         try {
             val atmClass = Class.forName("android.app.ActivityTaskManager")
             val getService = atmClass.getDeclaredMethod("getService")
@@ -196,7 +256,6 @@ class SwitcherUserService : ISwitcherService.Stub {
         } catch (_: Throwable) {
         }
 
-        // Fallback via ServiceManager.getService("activity_task")
         return try {
             val binder = getSystemServiceBinder("activity_task") ?: return null
             val stub = Class.forName("android.app.IActivityTaskManager\$Stub")
@@ -208,10 +267,22 @@ class SwitcherUserService : ISwitcherService.Stub {
     }
 
     @SuppressLint("PrivateApi", "BlockedPrivateApi")
-    private fun getActivityManagerService(): Any? {
+    private fun resolveActivityManagerService(): Any? {
         return try {
             val binder = getSystemServiceBinder("activity") ?: return null
             val stub = Class.forName("android.app.IActivityManager\$Stub")
+            val asInterface = stub.getDeclaredMethod("asInterface", IBinder::class.java)
+            asInterface.invoke(null, binder)
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    @SuppressLint("PrivateApi", "BlockedPrivateApi")
+    private fun resolveWindowManagerService(): Any? {
+        return try {
+            val binder = getSystemServiceBinder("window") ?: return null
+            val stub = Class.forName("android.view.IWindowManager\$Stub")
             val asInterface = stub.getDeclaredMethod("asInterface", IBinder::class.java)
             asInterface.invoke(null, binder)
         } catch (_: Throwable) {
@@ -226,45 +297,102 @@ class SwitcherUserService : ISwitcherService.Stub {
         return getService.invoke(null, name) as? IBinder
     }
 
-    private fun invokeGetRecentTasks(service: Any, maxNum: Int): List<*> {
-        // flags = ActivityManager.RECENT_IGNORE_UNAVAILABLE (0x2)
-        val flags = ActivityManager.RECENT_IGNORE_UNAVAILABLE
+    private fun findGetRecentTasksMethod(service: Any): Method? {
+        val methods = service.javaClass.methods.filter { it.name == "getRecentTasks" }
+        // Prefer 3-arg (maxNum, flags, userId), then 2-arg (maxNum, flags)
+        return methods.firstOrNull { m ->
+            val p = m.parameterTypes
+            p.size == 3 &&
+                p[0] == Int::class.javaPrimitiveType &&
+                p[1] == Int::class.javaPrimitiveType &&
+                p[2] == Int::class.javaPrimitiveType
+        } ?: methods.firstOrNull { m ->
+            val p = m.parameterTypes
+            p.size == 2 &&
+                p[0] == Int::class.javaPrimitiveType &&
+                p[1] == Int::class.javaPrimitiveType
+        }
+    }
+
+    private fun findMoveTaskToFrontMethod(service: Any): Method? {
+        val methods = service.javaClass.methods.filter { it.name == "moveTaskToFront" }
+        return methods.firstOrNull { m ->
+            val p = m.parameterTypes
+            p.size == 5 &&
+                p[1] == String::class.java &&
+                p[2] == Int::class.javaPrimitiveType &&
+                p[3] == Int::class.javaPrimitiveType &&
+                p[4] == Bundle::class.java
+        } ?: methods.firstOrNull { m ->
+            val p = m.parameterTypes
+            p.size == 3 &&
+                p[0] == Int::class.javaPrimitiveType &&
+                p[1] == Int::class.javaPrimitiveType &&
+                p[2] == Bundle::class.java
+        }
+    }
+
+    private fun findStartActivityFromRecentsMethod(service: Any): Method? {
+        return service.javaClass.methods.firstOrNull { m ->
+            m.name == "startActivityFromRecents" &&
+                m.parameterTypes.size == 2 &&
+                m.parameterTypes[0] == Int::class.javaPrimitiveType &&
+                m.parameterTypes[1] == Bundle::class.java
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Cached Binder: getRecentTasks (Full List)
+    // -------------------------------------------------------------------------
+
+    private fun fetchRecentTasksViaBinder(maxCount: Int): List<RecentTaskInfo> {
+        val fetchLimit = (maxCount * 3).coerceAtLeast(50)
+
+        // 1. Try cached IActivityTaskManager
+        val atm = atmService
+        val atmMethod = atmGetRecentTasksMethod
+        if (atm != null && atmMethod != null) {
+            val raw = invokeCachedGetRecentTasks(atm, atmMethod, fetchLimit)
+            val mapped = mapAndroidRecentTasks(raw, maxCount)
+            if (mapped.isNotEmpty()) return mapped
+        }
+
+        // 2. Try cached IActivityManager
+        val am = amService
+        val amMethod = amGetRecentTasksMethod
+        if (am != null && amMethod != null) {
+            val raw = invokeCachedGetRecentTasks(am, amMethod, fetchLimit)
+            val mapped = mapAndroidRecentTasks(raw, maxCount)
+            if (mapped.isNotEmpty()) return mapped
+        }
+
+        return emptyList()
+    }
+
+    private fun invokeCachedGetRecentTasks(service: Any, method: Method, maxNum: Int): List<*> {
+        // RECENT_WITH_EXCLUDED (0x1) ensures apps with FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS
+        // or HyperOS floating/singleInstance windows are NOT hidden.
+        val flags = ActivityManager.RECENT_WITH_EXCLUDED
         val userId = 0
 
-        val methods = service.javaClass.methods.filter { it.name == "getRecentTasks" }
-        for (method in methods) {
-            val params = method.parameterTypes
-            val result = try {
-                when {
-                    params.size == 3 &&
-                        params[0] == Int::class.javaPrimitiveType &&
-                        params[1] == Int::class.javaPrimitiveType &&
-                        params[2] == Int::class.javaPrimitiveType -> {
-                        method.invoke(service, maxNum, flags, userId)
-                    }
-
-                    params.size == 2 &&
-                        params[0] == Int::class.javaPrimitiveType &&
-                        params[1] == Int::class.javaPrimitiveType -> {
-                        method.invoke(service, maxNum, flags)
-                    }
-
-                    else -> null
-                }
-            } catch (_: Throwable) {
-                null
-            } ?: continue
-
-            if (result is List<*>) return result
-            // Unwrap ParceledListSlice.getList()
-            try {
-                val getList = result.javaClass.getMethod("getList")
-                val unwrapped = getList.invoke(result)
-                if (unwrapped is List<*>) return unwrapped
-            } catch (_: Throwable) {
+        val result = try {
+            when (method.parameterTypes.size) {
+                3 -> method.invoke(service, maxNum, flags, userId)
+                2 -> method.invoke(service, maxNum, flags)
+                else -> null
             }
+        } catch (t: Throwable) {
+            Log.w(TAG, "getRecentTasks threw: ${t.cause?.message ?: t.message}")
+            null
+        } ?: return emptyList<Any>()
+
+        if (result is List<*>) return result
+        return try {
+            val getList = result.javaClass.getMethod("getList")
+            (getList.invoke(result) as? List<*>) ?: emptyList<Any>()
+        } catch (_: Throwable) {
+            emptyList<Any>()
         }
-        return emptyList<Any>()
     }
 
     private fun mapAndroidRecentTasks(rawTasks: List<*>, maxCount: Int): List<RecentTaskInfo> {
@@ -274,6 +402,7 @@ class SwitcherUserService : ISwitcherService.Stub {
         for (item in rawTasks) {
             if (out.size >= maxCount) break
             val task = item as? ActivityManager.RecentTaskInfo ?: continue
+            if (isHomeOrRecentsTask(task)) continue
 
             val taskId = extractTaskId(task)
             val component: ComponentName? = extractBestComponent(task)
@@ -299,9 +428,37 @@ class SwitcherUserService : ISwitcherService.Stub {
         return out
     }
 
+    private fun mergeUniqueTasks(
+        primary: List<RecentTaskInfo>,
+        supplement: List<RecentTaskInfo>,
+        maxCount: Int
+    ): List<RecentTaskInfo> {
+        val out = ArrayList<RecentTaskInfo>(maxCount)
+        val seen = HashSet<String>(maxCount * 2)
+        for (t in primary) {
+            if (out.size >= maxCount) break
+            if (seen.add(t.packageName)) out.add(t)
+        }
+        for (t in supplement) {
+            if (out.size >= maxCount) break
+            if (seen.add(t.packageName)) out.add(t)
+        }
+        return out
+    }
+
+    private fun isHomeOrRecentsTask(task: ActivityManager.RecentTaskInfo): Boolean {
+        return try {
+            val field = task.javaClass.getField("topActivityType")
+            val type = field.getInt(task)
+            // WindowConfiguration.ACTIVITY_TYPE_HOME = 2, ACTIVITY_TYPE_RECENTS = 3
+            type == 2 || type == 3
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
     @Suppress("DEPRECATION")
     private fun extractTaskId(task: ActivityManager.RecentTaskInfo): Int {
-        // taskId is public since API 29; persistentId/id as fallback
         return try {
             val idField = task.javaClass.getField("taskId")
             val v = idField.getInt(task)
@@ -314,6 +471,7 @@ class SwitcherUserService : ISwitcherService.Stub {
     private fun extractBestComponent(task: ActivityManager.RecentTaskInfo): ComponentName? {
         return task.topActivity
             ?: readComponentField(task, "realActivity")
+            ?: task.baseActivity
             ?: task.origActivity
             ?: task.baseIntent?.component
     }
@@ -337,65 +495,70 @@ class SwitcherUserService : ISwitcherService.Stub {
     }
 
     // -------------------------------------------------------------------------
-    // Primary Binder Reflection: moveTaskToFront
+    // Cached Binder: moveTaskToFront & startActivityFromRecents (< 5ms)
     // -------------------------------------------------------------------------
 
     private fun moveTaskToFrontViaBinder(taskId: Int): Boolean {
-        val options = createNoAnimOptionsBundle()
+        val options = noAnimOptionsBundle
 
-        // 1. Try IActivityTaskManager.moveTaskToFront(IApplicationThread, String, int, int, Bundle)
-        try {
-            val atm = getActivityTaskManagerService()
-            if (atm != null && invokeMoveTaskToFront(atm, taskId, options)) {
-                return true
-            }
-        } catch (t: Throwable) {
-            Log.w(TAG, "IActivityTaskManager.moveTaskToFront failed: ${t.message}")
+        val atm = atmService
+        val atmMethod = atmMoveTaskMethod
+        if (atm != null && atmMethod != null && invokeCachedMoveTask(atm, atmMethod, taskId, options)) {
+            return true
         }
 
-        // 2. Try IActivityManager.moveTaskToFront(...)
-        try {
-            val am = getActivityManagerService()
-            if (am != null && invokeMoveTaskToFront(am, taskId, options)) {
-                return true
-            }
-        } catch (t: Throwable) {
-            Log.w(TAG, "IActivityManager.moveTaskToFront failed: ${t.message}")
+        val am = amService
+        val amMethod = amMoveTaskMethod
+        if (am != null && amMethod != null && invokeCachedMoveTask(am, amMethod, taskId, options)) {
+            return true
         }
 
         return false
     }
 
-    private fun invokeMoveTaskToFront(service: Any, taskId: Int, options: Bundle): Boolean {
-        val methods = service.javaClass.methods.filter { it.name == "moveTaskToFront" }
-        for (method in methods) {
-            val params = method.parameterTypes
-            try {
-                when {
-                    // Android 10-16: moveTaskToFront(IApplicationThread caller, String callingPackage, int taskId, int flags, Bundle options)
-                    params.size == 5 &&
-                        params[1] == String::class.java &&
-                        params[2] == Int::class.javaPrimitiveType &&
-                        params[3] == Int::class.javaPrimitiveType &&
-                        params[4] == Bundle::class.java -> {
-                        method.invoke(service, null, "com.android.shell", taskId, 0, options)
-                        return true
-                    }
-
-                    // Older signature: moveTaskToFront(int taskId, int flags, Bundle options)
-                    params.size == 3 &&
-                        params[0] == Int::class.javaPrimitiveType &&
-                        params[1] == Int::class.javaPrimitiveType &&
-                        params[2] == Bundle::class.java -> {
-                        method.invoke(service, taskId, 0, options)
-                        return true
-                    }
+    private fun invokeCachedMoveTask(
+        service: Any,
+        method: Method,
+        taskId: Int,
+        options: Bundle
+    ): Boolean {
+        return try {
+            when (method.parameterTypes.size) {
+                5 -> {
+                    method.invoke(
+                        service,
+                        null,
+                        "com.android.shell",
+                        taskId,
+                        ActivityManager.MOVE_TASK_NO_USER_ACTION,
+                        options
+                    )
+                    true
                 }
-            } catch (t: Throwable) {
-                Log.w(TAG, "moveTaskToFront(${params.size} args) threw: ${t.cause?.message ?: t.message}")
+
+                3 -> {
+                    method.invoke(service, taskId, ActivityManager.MOVE_TASK_NO_USER_ACTION, options)
+                    true
+                }
+
+                else -> false
             }
+        } catch (t: Throwable) {
+            Log.w(TAG, "moveTaskToFront(taskId=$taskId) threw: ${t.cause?.message ?: t.message}")
+            false
         }
-        return false
+    }
+
+    private fun startActivityFromRecentsViaBinder(taskId: Int): Boolean {
+        val atm = atmService ?: return false
+        val method = atmStartFromRecentsMethod ?: return false
+        return try {
+            val rc = method.invoke(atm, taskId, noAnimOptionsBundle) as? Int
+            rc == null || rc >= 0
+        } catch (t: Throwable) {
+            Log.w(TAG, "startActivityFromRecents(taskId=$taskId) threw: ${t.cause?.message ?: t.message}")
+            false
+        }
     }
 
     private fun createNoAnimOptionsBundle(): Bundle {
@@ -467,7 +630,7 @@ class SwitcherUserService : ISwitcherService.Stub {
     }
 
     // -------------------------------------------------------------------------
-    // Zero-Animation Window/Transition Scale Management
+    // Zero-Animation Window/Transition Scale Management (Direct IWindowManager)
     // -------------------------------------------------------------------------
 
     private fun beginZeroAnimWindow(restoreDelayMs: Int) {
@@ -476,37 +639,54 @@ class SwitcherUserService : ISwitcherService.Stub {
             restoreFuture = null
 
             if (!animZeroedByUs) {
-                val origWin = readGlobalSetting(KEY_WINDOW_ANIM)
-                val origTrans = readGlobalSetting(KEY_TRANSITION_ANIM)
-
-                val winIsZero = isZeroScale(origWin)
-                val transIsZero = isZeroScale(origTrans)
-
-                // If both are already 0, never touch or overwrite them
-                if (winIsZero && transIsZero) {
-                    savedWindowScale = null
-                    savedTransitionScale = null
-                    animZeroedByUs = false
-                    return
+                // Fast path (~0.5ms): direct IWindowManager Binder IPC
+                val scales = readAnimationScalesViaWm()
+                if (scales != null && scales.size >= 2) {
+                    val winZero = scales[0] == 0f
+                    val transZero = scales[1] == 0f
+                    if (winZero && transZero) {
+                        savedScales = null
+                        animZeroedByUs = false
+                        animZeroedViaWm = false
+                        return
+                    }
+                    savedScales = scales.copyOf()
+                    val zeroed = scales.copyOf()
+                    zeroed[0] = 0f // window_animation_scale
+                    zeroed[1] = 0f // transition_animation_scale
+                    if (writeAnimationScalesViaWm(zeroed)) {
+                        animZeroedByUs = true
+                        animZeroedViaWm = true
+                    }
+                } else {
+                    // Fallback: Settings.Global (only if IWindowManager unavailable)
+                    val origWin = readGlobalSetting(KEY_WINDOW_ANIM)
+                    val origTrans = readGlobalSetting(KEY_TRANSITION_ANIM)
+                    val winIsZero = isZeroScale(origWin)
+                    val transIsZero = isZeroScale(origTrans)
+                    if (winIsZero && transIsZero) {
+                        savedWindowScaleStr = null
+                        savedTransitionScaleStr = null
+                        animZeroedByUs = false
+                        animZeroedViaWm = false
+                        return
+                    }
+                    savedWindowScaleStr = if (winIsZero) null else (origWin ?: "1.0")
+                    savedTransitionScaleStr = if (transIsZero) null else (origTrans ?: "1.0")
+                    savedWindowScaleStr?.let { writeGlobalSetting(KEY_WINDOW_ANIM, "0") }
+                    savedTransitionScaleStr?.let { writeGlobalSetting(KEY_TRANSITION_ANIM, "0") }
+                    animZeroedByUs = true
+                    animZeroedViaWm = false
                 }
-
-                savedWindowScale = if (winIsZero) null else (origWin ?: "1.0")
-                savedTransitionScale = if (transIsZero) null else (origTrans ?: "1.0")
-
-                if (savedWindowScale != null) {
-                    writeGlobalSetting(KEY_WINDOW_ANIM, "0")
-                }
-                if (savedTransitionScale != null) {
-                    writeGlobalSetting(KEY_TRANSITION_ANIM, "0")
-                }
-                animZeroedByUs = true
             }
 
-            restoreFuture = restoreExecutor.schedule(
-                { restoreAnimationsImmediately() },
-                restoreDelayMs.toLong(),
-                TimeUnit.MILLISECONDS
-            )
+            if (animZeroedByUs) {
+                restoreFuture = restoreExecutor.schedule(
+                    { restoreAnimationsImmediately() },
+                    restoreDelayMs.toLong(),
+                    TimeUnit.MILLISECONDS
+                )
+            }
         }
     }
 
@@ -516,11 +696,38 @@ class SwitcherUserService : ISwitcherService.Stub {
             restoreFuture = null
             if (!animZeroedByUs) return
 
-            savedWindowScale?.let { writeGlobalSetting(KEY_WINDOW_ANIM, it) }
-            savedTransitionScale?.let { writeGlobalSetting(KEY_TRANSITION_ANIM, it) }
-            savedWindowScale = null
-            savedTransitionScale = null
+            if (animZeroedViaWm) {
+                savedScales?.let { writeAnimationScalesViaWm(it) }
+                savedScales = null
+            } else {
+                savedWindowScaleStr?.let { writeGlobalSetting(KEY_WINDOW_ANIM, it) }
+                savedTransitionScaleStr?.let { writeGlobalSetting(KEY_TRANSITION_ANIM, it) }
+                savedWindowScaleStr = null
+                savedTransitionScaleStr = null
+            }
             animZeroedByUs = false
+            animZeroedViaWm = false
+        }
+    }
+
+    private fun readAnimationScalesViaWm(): FloatArray? {
+        val wm = wmService ?: return null
+        val method = wmGetAnimScalesMethod ?: return null
+        return try {
+            method.invoke(wm) as? FloatArray
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun writeAnimationScalesViaWm(scales: FloatArray): Boolean {
+        val wm = wmService ?: return false
+        val method = wmSetAnimScalesMethod ?: return false
+        return try {
+            method.invoke(wm, scales)
+            true
+        } catch (_: Throwable) {
+            false
         }
     }
 

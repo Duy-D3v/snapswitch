@@ -63,7 +63,7 @@ class MainActivity : Activity() {
     private val keyDebugListener: (String) -> Unit = { summary ->
         runOnUiThread {
             if (!isFinishing && !isDestroyed && ::keyMonitorText.isInitialized) {
-                keyMonitorText.text = "Key Monitor: $summary"
+                keyMonitorText.text = summary
             }
         }
     }
@@ -566,7 +566,8 @@ class MainActivity : Activity() {
         }
         maxAppsOptionViews.clear()
         SnapSwitchPrefs.MAX_APPS_OPTIONS.forEachIndexed { idx, count ->
-            val pill = createSegmentPill("$count apps") {
+            val label = if (count >= 20) "All ($count)" else "$count"
+            val pill = createSegmentPill(label) {
                 prefs.setMaxApps(count)
                 updateMaxAppsSelection()
             }

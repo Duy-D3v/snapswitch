@@ -30,6 +30,7 @@ object RecentsParser {
 
     private val TOP_ACTIVITY_REGEX = Regex("""\btopActivity=(?:ComponentInfo\{([^}]+)\}|([^\s}]+))""")
     private val REAL_ACTIVITY_REGEX = Regex("""\brealActivity=(?:ComponentInfo\{([^}]+)\}|([^\s}]+))""")
+    private val BASE_ACTIVITY_REGEX = Regex("""\bbaseActivity=(?:ComponentInfo\{([^}]+)\}|([^\s}]+))""")
     private val ORIG_ACTIVITY_REGEX = Regex("""\borigActivity=(?:ComponentInfo\{([^}]+)\}|([^\s}]+))""")
     private val CMP_REGEX = Regex("""\bcmp=([^\s}]+)""")
     private val AFFINITY_REGEX = Regex("""\b(?:A|affinity)=(?:\d+:)?([a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)+)""")
@@ -39,7 +40,7 @@ object RecentsParser {
 
     fun parse(
         dumpsysOutput: String,
-        maxCount: Int = 10,
+        maxCount: Int = 20,
         excludedPackages: Set<String> = DEFAULT_EXCLUDED_PACKAGES
     ): List<RecentTaskInfo> {
         if (dumpsysOutput.isBlank() || maxCount <= 0) return emptyList()
@@ -91,6 +92,7 @@ object RecentsParser {
 
         val rawComponent = extractComponent(TOP_ACTIVITY_REGEX, block)
             ?: extractComponent(REAL_ACTIVITY_REGEX, block)
+            ?: extractComponent(BASE_ACTIVITY_REGEX, block)
             ?: extractComponent(ORIG_ACTIVITY_REGEX, block)
             ?: extractComponent(CMP_REGEX, block)
 

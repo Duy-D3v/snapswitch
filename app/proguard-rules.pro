@@ -27,6 +27,8 @@
 -dontwarn android.app.IActivityTaskManager
 -dontwarn android.app.IActivityManager
 -dontwarn android.app.ActivityTaskManager
+-dontwarn android.view.IWindowManager
+-dontwarn android.view.IWindowManager$Stub
 -dontwarn android.os.ServiceManager
 -dontwarn android.content.pm.ParceledListSlice
 -dontwarn sun.misc.Unsafe

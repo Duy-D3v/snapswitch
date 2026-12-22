@@ -196,6 +196,22 @@ object ShizukuBridge {
         }
     }
 
+    fun prepareZeroAnim(maxHoldMs: Int = 8000) {
+        val svc = getAliveService() ?: return
+        try {
+            svc.prepareZeroAnim(maxHoldMs)
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun cancelZeroAnim() {
+        val svc = getAliveService() ?: return
+        try {
+            svc.cancelZeroAnim()
+        } catch (_: Throwable) {
+        }
+    }
+
     fun switchToApp(
         taskId: Int,
         componentName: String,

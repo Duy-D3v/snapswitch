@@ -30,7 +30,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 /**
  * Core AccessibilityService handling:
  * - Zero-lag hardware keyboard Alt+Tab interception (Key Mapper compatible)
- * - Pre-inflated glassmorphic HUD overlay
+ * - Pre-inflated glassmorphic HUD overlay (up to 20 apps)
+ * - Dedicated high-priority switchExecutor (< 50ms switching isolated from screenshots/dumpsys)
  * - Debounced event-driven screenshot thumbnail caching (1200ms)
  * - Shizuku UserService fast app switching with non-Shizuku MRU fallback
  * - Built-in verification hooks (`com.snapswitch.ACTION_VERIFY_OVERLAY`)
@@ -42,12 +43,33 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
     private lateinit var hudController: HudOverlayController
 
     private val thumbnailCache = ThumbnailCache(ThumbnailCache.MAX_ENTRIES)
-    private val fallbackTracker = FallbackTaskTracker()
+    private val fallbackTracker = FallbackTaskTracker(maxCapacity = 30)
     private val stateMachine = CycleStateMachine()
 
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val bgExecutor = Executors.newSingleThreadExecutor { r ->
-        Thread(r, "SnapSwitch-Worker").apply { isDaemon = true }
+
+    // Dedicated MAX_PRIORITY thread exclusively for sub-50ms switching + zero-anim IPC
+    private val switchExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "SnapSwitch-Switch").apply {
+            isDaemon = true
+            priority = Thread.MAX_PRIORITY
+        }
+    }
+
+    // Isolated thread for recents list warmups & refreshes (never blocks switching)
+    private val recentsExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "SnapSwitch-Recents").apply {
+            isDaemon = true
+            priority = Thread.NORM_PRIORITY
+        }
+    }
+
+    // Low-priority thread for screenshot decoding & RGB_565 downscaling
+    private val screenshotExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "SnapSwitch-Thumb").apply {
+            isDaemon = true
+            priority = Thread.MIN_PRIORITY
+        }
     }
 
     private val isCapturingScreenshot = AtomicBoolean(false)
@@ -63,7 +85,11 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
         private set
 
     @Volatile
-    var lastKeySummary: String = "Press Alt+Tab (or configured trigger) to verify key delivery"
+    var lastKeySummary: String = "Press Alt+Tab to test"
+        private set
+
+    @Volatile
+    var lastPerfSummary: String = "Switch: -- • Recents: 0"
         private set
 
     @Volatile
@@ -84,10 +110,11 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
     }
 
     private val refreshRecentsRunnable = Runnable {
-        bgExecutor.execute {
+        recentsExecutor.execute {
             val fresh = fetchRecentsBlocking(prefs.maxApps)
             if (fresh.isNotEmpty()) {
                 warmRecentsCache = fresh
+                updatePerfTelemetry(switchMs = null, mode = null, recentsCount = fresh.size)
             }
         }
     }
@@ -100,6 +127,9 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
                     stateMachine.resetAll()
                     mainHandler.removeCallbacks(captureRunnable)
                     hudController.hide()
+                    if (prefs.zeroAnimSwitch) {
+                        switchExecutor.execute { ShizukuBridge.cancelZeroAnim() }
+                    }
                 }
 
                 ACTION_VERIFY_OVERLAY -> {
@@ -114,7 +144,7 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
 
     fun setKeyDebugListener(listener: ((String) -> Unit)?) {
         keyDebugListener = listener
-        listener?.invoke(lastKeySummary)
+        listener?.invoke("$lastPerfSummary\nKey: $lastKeySummary")
     }
 
     @SuppressLint("UnspecifiedRegisterReceiverFlag")
@@ -144,10 +174,12 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
             if (key == SnapSwitchPrefs.KEY_THUMBNAILS && !prefs.thumbnailsEnabled) {
                 mainHandler.removeCallbacks(captureRunnable)
                 thumbnailCache.evictAll()
+            } else if (key == SnapSwitchPrefs.KEY_MAX_APPS) {
+                scheduleRecentsWarmup(0L)
             }
         }
 
-        metadataCache = AppMetadataCache(this)
+        metadataCache = AppMetadataCache(this, maxEntries = 32)
         hudController = HudOverlayController(
             context = this,
             metadataCache = metadataCache,
@@ -175,7 +207,7 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
         Log.i(
             VERIFY_TAG,
             "SnapSwitchAccessibilityService connected (trigger=${prefs.triggerKey.label}, " +
-                "keyFilterCap=$hasKeyFilterCapability)"
+                "keyFilterCap=$hasKeyFilterCapability, maxApps=${prefs.maxApps})"
         )
     }
 
@@ -230,7 +262,7 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
             val summary = "$keyName $actionName (alt=${stateMachine.isAltHeld || event.isAltPressed}, " +
                 "consumed=${result.consumed}, action=${result.action::class.simpleName})"
             lastKeySummary = summary
-            debugListener.invoke(summary)
+            debugListener.invoke("$lastPerfSummary\nKey: $summary")
         }
 
         when (val act = result.action) {
@@ -238,6 +270,10 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
 
             is CycleStateMachine.Action.OpenHud -> {
                 mainHandler.removeCallbacks(captureRunnable)
+                // Pre-zero animation scales via oneway Binder IPC while HUD is open (0ms cost on Alt release)
+                if (prefs.zeroAnimSwitch) {
+                    switchExecutor.execute { ShizukuBridge.prepareZeroAnim(8000) }
+                }
                 hudController.show(activeTasks, act.initialIndex, prefs.thumbnailsEnabled)
                 refreshOpenHudAsync()
             }
@@ -247,15 +283,19 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
             }
 
             is CycleStateMachine.Action.CommitSelection -> {
-                hudController.hide()
                 val task = activeTasks.getOrNull(act.selectedIndex)
                 if (task != null) {
+                    // Dispatch switch on MAX_PRIORITY executor FIRST so Binder IPC runs in parallel with HUD hide
                     performSwitchAsync(task)
                 }
+                hudController.hide()
             }
 
             CycleStateMachine.Action.CancelHud -> {
                 hudController.hide()
+                if (prefs.zeroAnimSwitch) {
+                    switchExecutor.execute { ShizukuBridge.cancelZeroAnim() }
+                }
             }
         }
 
@@ -266,6 +306,9 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
         stateMachine.resetAll()
         if (::hudController.isInitialized) {
             hudController.hide()
+        }
+        if (::prefs.isInitialized && prefs.zeroAnimSwitch) {
+            switchExecutor.execute { ShizukuBridge.cancelZeroAnim() }
         }
     }
 
@@ -287,7 +330,9 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
             hudController.detach()
         }
         thumbnailCache.evictAll()
-        bgExecutor.shutdownNow()
+        switchExecutor.shutdownNow()
+        recentsExecutor.shutdownNow()
+        screenshotExecutor.shutdownNow()
         if (instance === this) {
             instance = null
         }
@@ -314,7 +359,7 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
     }
 
     fun triggerPreviewOverlay() {
-        bgExecutor.execute {
+        recentsExecutor.execute {
             val t0 = SystemClock.elapsedRealtime()
             val tasks = fetchRecentsBlocking(prefs.maxApps).ifEmpty {
                 buildSamplePreviewTasks()
@@ -322,6 +367,7 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
             val elapsed = SystemClock.elapsedRealtime() - t0
             warmRecentsCache = tasks
             activeTasks = tasks
+            updatePerfTelemetry(switchMs = null, mode = null, recentsCount = tasks.size)
             val initial = if (tasks.size >= 2) 1 else if (tasks.isNotEmpty()) 0 else -1
 
             Log.i(
@@ -337,10 +383,10 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
     }
 
     fun triggerVerifyRecents() {
-        bgExecutor.execute {
+        recentsExecutor.execute {
             val t0 = SystemClock.elapsedRealtime()
             val shizukuTasks = ShizukuBridge.getRecentTasks(prefs.maxApps)
-            val tasks = shizukuTasks ?: fallbackTracker.getRecentTasks(prefs.maxApps)
+            val tasks = fetchRecentsBlocking(prefs.maxApps)
             val elapsed = SystemClock.elapsedRealtime() - t0
             val source = if (shizukuTasks != null) "shizuku" else "fallback_mru"
 
@@ -363,7 +409,7 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
         val transAnim = Settings.Global.getString(contentResolver, Settings.Global.TRANSITION_ANIMATION_SCALE)
         Log.i(
             VERIFY_TAG,
-            "verify=status a11y=connected shizuku=${ShizukuBridge.getStatus()} " +
+            "verify=status a11y=connected keyFilterCap=$hasKeyFilterCapability shizuku=${ShizukuBridge.getStatus()} " +
                 "trigger=${prefs.triggerKey.label} zeroAnim=${prefs.zeroAnimSwitch} " +
                 "restoreMs=${prefs.restoreDelayMs} thumbsEnabled=${prefs.thumbnailsEnabled} " +
                 "thumbCount=${thumbnailCache.size()} thumbBytes=${thumbnailCache.approximateByteCount()} " +
@@ -378,38 +424,38 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
 
     private fun handleCardClick(index: Int) {
         val action = stateMachine.onCardClicked(index)
-        hudController.hide()
         if (action is CycleStateMachine.Action.CommitSelection) {
             val task = activeTasks.getOrNull(action.selectedIndex)
             if (task != null) {
                 performSwitchAsync(task)
             }
         }
+        hudController.hide()
     }
 
     private fun handleOutsideTap() {
         stateMachine.onExternalDismiss()
         hudController.hide()
+        if (prefs.zeroAnimSwitch) {
+            switchExecutor.execute { ShizukuBridge.cancelZeroAnim() }
+        }
     }
 
     private fun getInstantRecentSnapshot(): List<RecentTaskInfo> {
         val max = prefs.maxApps
         val warm = warmRecentsCache
-        if (warm.isNotEmpty()) {
-            return reorderWithCurrentForeground(warm, max)
-        }
         val fallback = fallbackTracker.getRecentTasks(max)
-        if (fallback.isNotEmpty()) {
-            return fallback
-        }
-        return emptyList()
+        if (warm.isEmpty()) return fallback
+        if (fallback.isEmpty()) return reorderWithCurrentForeground(warm, max)
+        return reorderWithCurrentForeground(mergeUnique(warm, fallback, max), max)
     }
 
     private fun refreshOpenHudAsync() {
-        bgExecutor.execute {
+        recentsExecutor.execute {
             val fresh = fetchRecentsBlocking(prefs.maxApps)
             if (fresh.isEmpty()) return@execute
             warmRecentsCache = fresh
+            updatePerfTelemetry(switchMs = null, mode = null, recentsCount = fresh.size)
             mainHandler.post {
                 if (!hudController.isVisible()) return@post
                 if (fresh != activeTasks) {
@@ -423,10 +469,32 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
 
     private fun fetchRecentsBlocking(maxCount: Int): List<RecentTaskInfo> {
         val shizukuTasks = ShizukuBridge.getRecentTasks(maxCount)
-        if (!shizukuTasks.isNullOrEmpty()) {
-            return reorderWithCurrentForeground(shizukuTasks, maxCount)
+        val fallbackTasks = fallbackTracker.getRecentTasks(maxCount)
+        val combined = when {
+            !shizukuTasks.isNullOrEmpty() && fallbackTasks.isNotEmpty() ->
+                mergeUnique(shizukuTasks, fallbackTasks, maxCount)
+            !shizukuTasks.isNullOrEmpty() -> shizukuTasks
+            else -> fallbackTasks
         }
-        return fallbackTracker.getRecentTasks(maxCount)
+        return reorderWithCurrentForeground(combined, maxCount)
+    }
+
+    private fun mergeUnique(
+        primary: List<RecentTaskInfo>,
+        secondary: List<RecentTaskInfo>,
+        maxCount: Int
+    ): List<RecentTaskInfo> {
+        val out = ArrayList<RecentTaskInfo>(maxCount)
+        val seen = HashSet<String>(maxCount * 2)
+        for (task in primary) {
+            if (out.size >= maxCount) break
+            if (seen.add(task.packageName)) out.add(task)
+        }
+        for (task in secondary) {
+            if (out.size >= maxCount) break
+            if (seen.add(task.packageName)) out.add(task)
+        }
+        return out
     }
 
     private fun reorderWithCurrentForeground(
@@ -449,7 +517,8 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
     }
 
     private fun performSwitchAsync(task: RecentTaskInfo) {
-        bgExecutor.execute {
+        val tDispatch = SystemClock.elapsedRealtime()
+        switchExecutor.execute {
             val switchedViaShizuku = ShizukuBridge.switchToApp(
                 taskId = task.taskId,
                 componentName = task.componentName,
@@ -458,10 +527,28 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
                 restoreDelayMs = prefs.restoreDelayMs
             )
 
-            if (!switchedViaShizuku) {
+            val mode = if (switchedViaShizuku) {
+                "shizuku"
+            } else {
                 fallbackSwitchToApp(task.packageName)
+                "fallback"
             }
+
+            val elapsedMs = SystemClock.elapsedRealtime() - tDispatch
+            updatePerfTelemetry(switchMs = elapsedMs, mode = mode, recentsCount = warmRecentsCache.size)
         }
+    }
+
+    private fun updatePerfTelemetry(switchMs: Long?, mode: String?, recentsCount: Int) {
+        val current = lastPerfSummary
+        val switchPart = if (switchMs != null && mode != null) {
+            "Switch: ${switchMs}ms ($mode)"
+        } else {
+            current.substringBefore(" •", "Switch: --")
+        }
+        val summary = "$switchPart • Recents: $recentsCount"
+        lastPerfSummary = summary
+        keyDebugListener?.invoke("$summary\nKey: $lastKeySummary")
     }
 
     private fun fallbackSwitchToApp(packageName: String) {
@@ -492,7 +579,7 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
         try {
             takeScreenshot(
                 Display.DEFAULT_DISPLAY,
-                bgExecutor,
+                screenshotExecutor,
                 object : TakeScreenshotCallback {
                     override fun onSuccess(screenshot: ScreenshotResult) {
                         try {
@@ -555,7 +642,7 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
         const val EXTRA_VERIFY = "verify"
 
         private const val SCREENSHOT_DEBOUNCE_MS = 1200L
-        private const val RECENTS_WARMUP_DEBOUNCE_MS = 140L
+        private const val RECENTS_WARMUP_DEBOUNCE_MS = 100L
 
         @Volatile
         var instance: SnapSwitchAccessibilityService? = null

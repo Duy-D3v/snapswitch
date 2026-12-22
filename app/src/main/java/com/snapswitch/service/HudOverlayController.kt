@@ -458,7 +458,7 @@ class HudOverlayController(
     private fun dp(value: Int): Int = (value * density).roundToInt()
 
     companion object {
-        const val MAX_SLOTS = 10
+        const val MAX_SLOTS = 20
 
         private const val COLOR_GLASS_BG = 0xD914161A.toInt()
         private const val COLOR_GLASS_BORDER = 0x2AFFFFFF

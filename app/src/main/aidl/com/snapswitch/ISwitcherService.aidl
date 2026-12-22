@@ -17,4 +17,8 @@ interface ISwitcherService {
     ) = 2;
 
     String getDiagnostics() = 3;
+
+    oneway void prepareZeroAnim(int maxHoldMs) = 4;
+
+    oneway void cancelZeroAnim() = 5;
 }

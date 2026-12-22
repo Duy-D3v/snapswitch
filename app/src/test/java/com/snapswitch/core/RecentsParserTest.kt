@@ -114,7 +114,7 @@ class RecentsParserTest {
               * Recent #0: Task{a #1 type=standard}
                 realActivity=com.app.one/.Main
               * Recent #1: Task{b #2 type=standard}
-                realActivity=com.app.two/.Main
+                baseActivity=ComponentInfo{com.app.two/com.app.two.HomeActivity}
               * Recent #2: Task{c #3 type=standard}
                 realActivity=com.app.three/.Main
         """.trimIndent()
@@ -123,5 +123,6 @@ class RecentsParserTest {
         assertEquals(2, limited.size)
         assertEquals("com.app.one", limited[0].packageName)
         assertEquals("com.app.two", limited[1].packageName)
+        assertEquals("com.app.two/com.app.two.HomeActivity", limited[1].componentName)
     }
 }

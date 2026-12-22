@@ -64,9 +64,9 @@ class SnapSwitchPrefs(context: Context) {
     fun reload() {
         triggerKey = TriggerKey.fromPref(prefs.getString(KEY_TRIGGER, TriggerKey.TAB.prefValue))
         zeroAnimSwitch = prefs.getBoolean(KEY_ZERO_ANIM, true)
-        restoreDelayMs = prefs.getInt(KEY_RESTORE_DELAY, DEFAULT_RESTORE_DELAY_MS)
+        restoreDelayMs = prefs.getInt(KEY_RESTORE_DELAY, DEFAULT_RESTORE_DELAY_MS).coerceIn(30, 1000)
         thumbnailsEnabled = prefs.getBoolean(KEY_THUMBNAILS, true)
-        maxApps = prefs.getInt(KEY_MAX_APPS, DEFAULT_MAX_APPS).coerceIn(4, 10)
+        maxApps = prefs.getInt(KEY_MAX_APPS, DEFAULT_MAX_APPS).coerceIn(4, 20)
     }
 
     fun setTriggerKey(value: TriggerKey) {
@@ -80,8 +80,9 @@ class SnapSwitchPrefs(context: Context) {
     }
 
     fun setRestoreDelayMs(delayMs: Int) {
-        restoreDelayMs = delayMs
-        prefs.edit().putInt(KEY_RESTORE_DELAY, delayMs).apply()
+        val clamped = delayMs.coerceIn(30, 1000)
+        restoreDelayMs = clamped
+        prefs.edit().putInt(KEY_RESTORE_DELAY, clamped).apply()
     }
 
     fun setThumbnailsEnabled(enabled: Boolean) {
@@ -90,7 +91,7 @@ class SnapSwitchPrefs(context: Context) {
     }
 
     fun setMaxApps(count: Int) {
-        val clamped = count.coerceIn(4, 10)
+        val clamped = count.coerceIn(4, 20)
         maxApps = clamped
         prefs.edit().putInt(KEY_MAX_APPS, clamped).apply()
     }
@@ -103,10 +104,10 @@ class SnapSwitchPrefs(context: Context) {
         const val KEY_THUMBNAILS = "thumbnails_enabled"
         const val KEY_MAX_APPS = "max_apps"
 
-        const val DEFAULT_RESTORE_DELAY_MS = 250
-        const val DEFAULT_MAX_APPS = 8
+        const val DEFAULT_RESTORE_DELAY_MS = 80
+        const val DEFAULT_MAX_APPS = 16
 
-        val RESTORE_DELAY_OPTIONS = intArrayOf(200, 250, 400)
-        val MAX_APPS_OPTIONS = intArrayOf(6, 8, 10)
+        val RESTORE_DELAY_OPTIONS = intArrayOf(40, 80, 150, 250)
+        val MAX_APPS_OPTIONS = intArrayOf(8, 12, 16, 20)
     }
 }
