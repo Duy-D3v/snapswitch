@@ -21,4 +21,6 @@ interface ISwitcherService {
     oneway void prepareZeroAnim(int maxHoldMs) = 4;
 
     oneway void cancelZeroAnim() = 5;
+
+    byte[] getTaskThumbnail(int taskId, int maxWidth, int maxHeight) = 6;
 }

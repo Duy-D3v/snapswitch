@@ -25,23 +25,23 @@ class SnapSwitchPrefs(context: Context) {
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
     @Volatile
-    var triggerKey: TriggerKey = TriggerKey.fromPref(prefs.getString(KEY_TRIGGER, TriggerKey.TAB.prefValue))
+    var triggerKey: TriggerKey = TriggerKey.TAB
         private set
 
     @Volatile
-    var zeroAnimSwitch: Boolean = prefs.getBoolean(KEY_ZERO_ANIM, true)
+    var zeroAnimSwitch: Boolean = true
         private set
 
     @Volatile
-    var restoreDelayMs: Int = prefs.getInt(KEY_RESTORE_DELAY, DEFAULT_RESTORE_DELAY_MS)
+    var restoreDelayMs: Int = DEFAULT_RESTORE_DELAY_MS
         private set
 
     @Volatile
-    var thumbnailsEnabled: Boolean = prefs.getBoolean(KEY_THUMBNAILS, true)
+    var thumbnailsEnabled: Boolean = true
         private set
 
     @Volatile
-    var maxApps: Int = prefs.getInt(KEY_MAX_APPS, DEFAULT_MAX_APPS)
+    var maxApps: Int = DEFAULT_MAX_APPS
         private set
 
     private var onChangedCallback: ((String?) -> Unit)? = null
@@ -49,6 +49,26 @@ class SnapSwitchPrefs(context: Context) {
     private val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
         reload()
         onChangedCallback?.invoke(key)
+    }
+
+    init {
+        migrateIfNeeded()
+        reload()
+    }
+
+    private fun migrateIfNeeded() {
+        val storedSchema = prefs.getInt(KEY_SCHEMA_VERSION, 0)
+        if (storedSchema < CURRENT_SCHEMA_VERSION) {
+            val editor = prefs.edit()
+            if (prefs.contains(KEY_MAX_APPS)) {
+                val oldMax = prefs.getInt(KEY_MAX_APPS, DEFAULT_MAX_APPS)
+                if (oldMax <= 10) {
+                    editor.putInt(KEY_MAX_APPS, DEFAULT_MAX_APPS)
+                }
+            }
+            editor.putInt(KEY_SCHEMA_VERSION, CURRENT_SCHEMA_VERSION)
+            editor.apply()
+        }
     }
 
     fun registerListener(callback: (String?) -> Unit) {
@@ -66,7 +86,7 @@ class SnapSwitchPrefs(context: Context) {
         zeroAnimSwitch = prefs.getBoolean(KEY_ZERO_ANIM, true)
         restoreDelayMs = prefs.getInt(KEY_RESTORE_DELAY, DEFAULT_RESTORE_DELAY_MS).coerceIn(30, 1000)
         thumbnailsEnabled = prefs.getBoolean(KEY_THUMBNAILS, true)
-        maxApps = prefs.getInt(KEY_MAX_APPS, DEFAULT_MAX_APPS).coerceIn(4, 20)
+        maxApps = prefs.getInt(KEY_MAX_APPS, DEFAULT_MAX_APPS).coerceIn(4, 40)
     }
 
     fun setTriggerKey(value: TriggerKey) {
@@ -91,13 +111,16 @@ class SnapSwitchPrefs(context: Context) {
     }
 
     fun setMaxApps(count: Int) {
-        val clamped = count.coerceIn(4, 20)
+        val clamped = count.coerceIn(4, 40)
         maxApps = clamped
         prefs.edit().putInt(KEY_MAX_APPS, clamped).apply()
     }
 
     companion object {
         const val PREFS_NAME = "snapswitch_prefs"
+        const val KEY_SCHEMA_VERSION = "prefs_schema_version"
+        const val CURRENT_SCHEMA_VERSION = 2
+
         const val KEY_TRIGGER = "trigger_key"
         const val KEY_ZERO_ANIM = "zero_anim_switch"
         const val KEY_RESTORE_DELAY = "restore_delay_ms"
@@ -105,9 +128,9 @@ class SnapSwitchPrefs(context: Context) {
         const val KEY_MAX_APPS = "max_apps"
 
         const val DEFAULT_RESTORE_DELAY_MS = 80
-        const val DEFAULT_MAX_APPS = 16
+        const val DEFAULT_MAX_APPS = 40
 
         val RESTORE_DELAY_OPTIONS = intArrayOf(40, 80, 150, 250)
-        val MAX_APPS_OPTIONS = intArrayOf(8, 12, 16, 20)
+        val MAX_APPS_OPTIONS = intArrayOf(40, 12, 20)
     }
 }

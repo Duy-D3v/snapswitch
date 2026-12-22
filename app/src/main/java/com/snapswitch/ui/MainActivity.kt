@@ -566,7 +566,7 @@ class MainActivity : Activity() {
         }
         maxAppsOptionViews.clear()
         SnapSwitchPrefs.MAX_APPS_OPTIONS.forEachIndexed { idx, count ->
-            val label = if (count >= 20) "All ($count)" else "$count"
+            val label = if (count >= 40) "All ($count)" else "$count"
             val pill = createSegmentPill(label) {
                 prefs.setMaxApps(count)
                 updateMaxAppsSelection()

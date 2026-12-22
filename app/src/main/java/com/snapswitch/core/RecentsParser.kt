@@ -5,12 +5,9 @@ import com.snapswitch.RecentTaskInfo
 /**
  * Parses `dumpsys activity recents` output across AOSP Android 11–16 and Xiaomi HyperOS / MIUI.
  *
- * Supported activity patterns:
- * - `topActivity=ComponentInfo{pkg/act}` and `topActivity=pkg/act`
- * - `realActivity=ComponentInfo{pkg/act}` and `realActivity=pkg/act`
- * - `origActivity=ComponentInfo{pkg/act}` and `origActivity=pkg/act`
- * - `cmp=pkg/act` (inside baseIntent / intent)
- * - `A=10xxx:pkg` / `affinity=10xxx:pkg` as last-resort package fallback
+ * Scans BOTH `Visible recent task #N:` summary blocks and full `* Recent #N:` blocks,
+ * preserving first-seen MRU order and enriching earlier entries with full taskId,
+ * componentName, and lastActiveTime details from later blocks for the same package.
  */
 object RecentsParser {
 
@@ -24,7 +21,10 @@ object RecentsParser {
         "com.snapswitch"
     )
 
-    private val RECENT_HEADER_REGEX = Regex("""^\s*\*?\s*Recent\s+#(\d+)\s*:\s*(.*)$""")
+    private val RECENT_HEADER_REGEX = Regex(
+        """^\s*(?:\*\s*)?(?:Visible\s+recent\s+task|Recent)\s+#(\d+)\s*:\s*(.*)$""",
+        RegexOption.IGNORE_CASE
+    )
     private val TASK_ID_HASH_REGEX = Regex("""#(\d+)\b""")
     private val TASK_ID_FIELD_REGEX = Regex("""\b(?:taskId|id)=(\d+)\b""")
 
@@ -33,6 +33,7 @@ object RecentsParser {
     private val BASE_ACTIVITY_REGEX = Regex("""\bbaseActivity=(?:ComponentInfo\{([^}]+)\}|([^\s}]+))""")
     private val ORIG_ACTIVITY_REGEX = Regex("""\borigActivity=(?:ComponentInfo\{([^}]+)\}|([^\s}]+))""")
     private val CMP_REGEX = Regex("""\bcmp=([^\s}]+)""")
+    private val PKG_INTENT_REGEX = Regex("""\bpkg=([a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)+)""")
     private val AFFINITY_REGEX = Regex("""\b(?:A|affinity)=(?:\d+:)?([a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)+)""")
     private val LAST_ACTIVE_REGEX = Regex("""\blastActiveTime=(\d+)""")
 
@@ -40,24 +41,46 @@ object RecentsParser {
 
     fun parse(
         dumpsysOutput: String,
-        maxCount: Int = 20,
+        maxCount: Int = 40,
         excludedPackages: Set<String> = DEFAULT_EXCLUDED_PACKAGES
     ): List<RecentTaskInfo> {
         if (dumpsysOutput.isBlank() || maxCount <= 0) return emptyList()
 
         val blocks = splitIntoRecentBlocks(dumpsysOutput)
-        val result = ArrayList<RecentTaskInfo>(minOf(maxCount, blocks.size))
-        val seenPackages = HashSet<String>(maxCount * 2)
+        val merged = LinkedHashMap<String, RecentTaskInfo>(minOf(maxCount, blocks.size).coerceAtLeast(8))
 
         for (block in blocks) {
-            if (result.size >= maxCount) break
             val parsed = parseBlock(block) ?: continue
             if (parsed.packageName in excludedPackages) continue
-            if (!seenPackages.add(parsed.packageName)) continue
-            result.add(parsed)
+
+            val existing = merged[parsed.packageName]
+            if (existing == null) {
+                if (merged.size < maxCount) {
+                    merged[parsed.packageName] = parsed
+                }
+            } else {
+                // Enrich earlier summary block (e.g., Visible recent tasks) with full fields
+                val enrichedTaskId = if (existing.taskId > 0) existing.taskId else parsed.taskId
+                val enrichedCmp = if (existing.componentName.isNotBlank()) {
+                    existing.componentName
+                } else {
+                    parsed.componentName
+                }
+                val enrichedTime = maxOf(existing.lastActiveTime, parsed.lastActiveTime)
+                if (enrichedTaskId != existing.taskId ||
+                    enrichedCmp != existing.componentName ||
+                    enrichedTime != existing.lastActiveTime
+                ) {
+                    merged[parsed.packageName] = existing.copy(
+                        taskId = enrichedTaskId,
+                        componentName = enrichedCmp,
+                        lastActiveTime = enrichedTime
+                    )
+                }
+            }
         }
 
-        return result
+        return merged.values.toList()
     }
 
     private fun splitIntoRecentBlocks(output: String): List<String> {
@@ -69,7 +92,7 @@ object RecentsParser {
                 current?.let { blocks.add(it.toString()) }
                 current = StringBuilder(line).append('\n')
             } else if (current != null) {
-                // Stop accumulating if we leave the recents section for an unrelated top-level section
+                // Stop accumulating if we hit a new top-level section header
                 if (line.isNotEmpty() && !line[0].isWhitespace() && !line.startsWith("*")) {
                     blocks.add(current.toString())
                     current = null
@@ -99,9 +122,14 @@ object RecentsParser {
         val (pkg, component) = if (rawComponent != null) {
             parseComponent(rawComponent)
         } else {
-            val affinityPkg = AFFINITY_REGEX.find(block)?.groupValues?.getOrNull(1)
-            if (affinityPkg.isNullOrBlank()) return null
-            affinityPkg to ""
+            val intentPkg = PKG_INTENT_REGEX.find(block)?.groupValues?.getOrNull(1)
+            if (!intentPkg.isNullOrBlank()) {
+                intentPkg to ""
+            } else {
+                val affinityPkg = AFFINITY_REGEX.find(block)?.groupValues?.getOrNull(1)
+                if (affinityPkg.isNullOrBlank()) return null
+                affinityPkg to ""
+            }
         }
 
         if (pkg.isBlank() || !pkg.contains('.')) return null

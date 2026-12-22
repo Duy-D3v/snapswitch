@@ -31,4 +31,6 @@
 -dontwarn android.view.IWindowManager$Stub
 -dontwarn android.os.ServiceManager
 -dontwarn android.content.pm.ParceledListSlice
+-dontwarn android.window.TaskSnapshot
+-dontwarn android.graphics.GraphicBuffer
 -dontwarn sun.misc.Unsafe

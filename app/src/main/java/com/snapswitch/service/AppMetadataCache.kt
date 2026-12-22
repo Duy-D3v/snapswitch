@@ -4,18 +4,21 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.drawable.Drawable
 import android.util.LruCache
+import com.snapswitch.core.ThumbnailCache
 
 data class AppMetadata(
     val packageName: String,
     val label: String,
-    val icon: Drawable?
+    val icon: Drawable?,
+    val tintColorTop: Int = 0xFF232834.toInt(),
+    val tintColorBottom: Int = 0xFF151820.toInt()
 )
 
 /**
- * Lightweight LRU cache for resolved app labels and icons so opening the HUD
- * performs zero PackageManager binder queries on repeated switches.
+ * Lightweight LRU cache for resolved app labels, icons, and dominant gradient tints
+ * so opening the HUD performs zero PackageManager binder queries on repeated switches.
  */
-class AppMetadataCache(context: Context, maxEntries: Int = 24) {
+class AppMetadataCache(context: Context, maxEntries: Int = 48) {
 
     private val pm: PackageManager = context.applicationContext.packageManager
     private val cache = LruCache<String, AppMetadata>(maxEntries)
@@ -32,7 +35,14 @@ class AppMetadataCache(context: Context, maxEntries: Int = 24) {
             } catch (_: Throwable) {
                 null
             }
-            AppMetadata(packageName = packageName, label = label, icon = icon)
+            val (tintTop, tintBottom) = ThumbnailCache.extractDominantTintColors(icon)
+            AppMetadata(
+                packageName = packageName,
+                label = label,
+                icon = icon,
+                tintColorTop = tintTop,
+                tintColorBottom = tintBottom
+            )
         } catch (_: Throwable) {
             AppMetadata(
                 packageName = packageName,

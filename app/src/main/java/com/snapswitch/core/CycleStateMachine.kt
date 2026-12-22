@@ -260,6 +260,14 @@ class CycleStateMachine(
     }
 
     /**
+     * Synchronizes selection when the user flips pages via chevron buttons or horizontal swipe.
+     */
+    fun setSelectedIndex(index: Int) {
+        if (!isHudVisible || itemCount <= 0) return
+        selectedIndex = index.coerceIn(0, itemCount - 1)
+    }
+
+    /**
      * Called when user taps outside HUD or system dismisses overlay.
      */
     fun onExternalDismiss() {

@@ -230,6 +230,17 @@ object ShizukuBridge {
         }
     }
 
+    fun getTaskThumbnail(taskId: Int, maxWidth: Int, maxHeight: Int): ByteArray? {
+        if (taskId <= 0) return null
+        val svc = getAliveService() ?: return null
+        return try {
+            svc.getTaskThumbnail(taskId, maxWidth, maxHeight)
+        } catch (t: Throwable) {
+            Log.w(TAG, "Shizuku getTaskThumbnail($taskId) failed: ${t.message}")
+            null
+        }
+    }
+
     fun getDiagnostics(): String {
         val svc = getAliveService() ?: return "shizuku=${getStatus()}"
         return try {

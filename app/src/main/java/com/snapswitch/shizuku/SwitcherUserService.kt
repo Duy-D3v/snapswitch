@@ -5,6 +5,12 @@ import android.app.ActivityManager
 import android.app.ActivityOptions
 import android.content.ComponentName
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.ColorSpace
+import android.graphics.Paint
+import android.graphics.Rect
+import android.hardware.HardwareBuffer
 import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
@@ -17,27 +23,29 @@ import com.snapswitch.RecentTaskInfo
 import com.snapswitch.core.RecentsParser
 import org.lsposed.hiddenapibypass.HiddenApiBypass
 import java.io.BufferedReader
+import java.io.ByteArrayOutputStream
 import java.io.InputStreamReader
 import java.lang.reflect.Method
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.math.min
+import kotlin.math.roundToInt
 import kotlin.system.exitProcess
 
 /**
  * Privileged Shizuku UserService running in shell UID (2000).
  *
- * Sub-50ms switching design:
+ * Sub-50ms switching + real-time system TaskSnapshot thumbnails:
  * - Caches IActivityTaskManager, IActivityManager, IWindowManager Binder proxies and
- *   reflected Method handles ONCE at startup (zero reflection/lookup overhead on switch).
- * - Uses direct IWindowManager.getAnimationScales / setAnimationScales Binder IPC (~0.5ms)
- *   instead of spawning `settings` subprocesses (~160ms).
- * - Supports `oneway prepareZeroAnim()` on HUD open so animation scales are ALREADY 0
- *   before Alt is released.
- * - Switches via cached `moveTaskToFront` -> `startActivityFromRecents` Binder IPC (~2-10ms),
- *   falling back to `cmd activity start-activity` only if Binder fails or taskId <= 0.
- * - Fetches full recent task list using RECENT_WITH_EXCLUDED + baseActivity extraction +
- *   automatic `dumpsys activity recents` supplement if Binder returns fewer tasks than requested.
+ *   reflected Method handles ONCE at startup.
+ * - Direct IWindowManager.getAnimationScales / setAnimationScales (~0.5ms).
+ * - Fetches live TaskSnapshot HardwareBuffers via IActivityTaskManager.getTaskSnapshot(...)
+ *   across Android 11–16 overloads, downscaled to RGB_565 JPEG (~15–30 KB).
+ * - Always merges Binder recents (RECENT_WITH_EXCLUDED | RECENT_IGNORE_UNAVAILABLE, ceiling 100)
+ *   with full `dumpsys activity recents` parsing so HyperOS never drops older open apps.
  */
 @Keep
 class SwitcherUserService : ISwitcherService.Stub {
@@ -56,11 +64,13 @@ class SwitcherUserService : ISwitcherService.Stub {
     private var animZeroedByUs: Boolean = false
     private var animZeroedViaWm: Boolean = false
 
-    // Cached Binder proxies & Method handles (zero reflection overhead on hot path)
+    // Cached Binder proxies & Method handles
     @Volatile private var atmService: Any? = null
     @Volatile private var atmMoveTaskMethod: Method? = null
     @Volatile private var atmStartFromRecentsMethod: Method? = null
     @Volatile private var atmGetRecentTasksMethod: Method? = null
+    @Volatile private var getTaskSnapshotMethods: List<Pair<Any, Method>> = emptyList()
+    @Volatile private var takeTaskSnapshotMethods: List<Pair<Any, Method>> = emptyList()
 
     @Volatile private var amService: Any? = null
     @Volatile private var amMoveTaskMethod: Method? = null
@@ -71,6 +81,21 @@ class SwitcherUserService : ISwitcherService.Stub {
     @Volatile private var wmSetAnimScalesMethod: Method? = null
 
     private val noAnimOptionsBundle: Bundle by lazy { createNoAnimOptionsBundle() }
+
+    private data class CachedThumb(
+        val snapshotId: Long,
+        val captureTime: Long,
+        val bytes: ByteArray,
+        val maxWidth: Int,
+        val maxHeight: Int
+    )
+
+    private val snapshotByteCache = ConcurrentHashMap<Int, CachedThumb>()
+    private val snapshotHits = AtomicInteger(0)
+    private val snapshotMisses = AtomicInteger(0)
+
+    @Volatile private var snapshotSignatureSummary: String = "none"
+    @Volatile private var lastSnapshotError: String = "none"
 
     @Volatile private var lastRecentsSource: String = "none"
     @Volatile private var lastSwitchMethod: String = "none"
@@ -100,6 +125,7 @@ class SwitcherUserService : ISwitcherService.Stub {
     }
 
     override fun destroy() {
+        snapshotByteCache.clear()
         restoreAnimationsImmediately()
         restoreExecutor.shutdownNow()
         exitProcess(0)
@@ -114,35 +140,95 @@ class SwitcherUserService : ISwitcherService.Stub {
     }
 
     override fun getRecentTasks(maxCount: Int): List<RecentTaskInfo> {
-        val target = maxCount.coerceIn(1, 30)
+        val target = maxCount.coerceIn(1, 40)
 
-        // Primary: Cached Binder IPC with RECENT_WITH_EXCLUDED
+        // Primary: Cached Binder IPC with large ceiling before filtering
         val binderTasks = fetchRecentTasksViaBinder(target)
 
-        // If Binder returned enough tasks, return immediately (~1-2ms)
-        if (binderTasks.size >= target) {
-            lastRecentsSource = "binder"
-            return binderTasks
-        }
-
-        // Supplement with `dumpsys activity recents` if Binder returned fewer tasks
-        // (handles HyperOS/MIUI Binder filtering or multi-user/freeform tasks)
+        // Always also parse full `dumpsys activity recents` so tasks hidden by HyperOS Binder
+        // truncation (e.g., older open apps) are still included in exact MRU order.
         val dumpsysOut = runShellCommand(arrayOf("dumpsys", "activity", "recents"))
-        if (!dumpsysOut.isNullOrBlank()) {
-            val dumpsysTasks = RecentsParser.parse(dumpsysOut, target)
-            if (binderTasks.isEmpty() && dumpsysTasks.isNotEmpty()) {
-                lastRecentsSource = "dumpsys"
-                return dumpsysTasks
-            }
-            if (dumpsysTasks.isNotEmpty()) {
-                val merged = mergeUniqueTasks(binderTasks, dumpsysTasks, target)
-                lastRecentsSource = if (merged.size > binderTasks.size) "binder+dumpsys" else "binder"
-                return merged
-            }
+        val dumpsysTasks = if (!dumpsysOut.isNullOrBlank()) {
+            RecentsParser.parse(dumpsysOut, target)
+        } else {
+            emptyList()
         }
 
-        lastRecentsSource = if (binderTasks.isNotEmpty()) "binder" else "empty"
-        return binderTasks
+        return when {
+            binderTasks.isNotEmpty() && dumpsysTasks.isNotEmpty() -> {
+                val merged = mergeEnrichingTasks(binderTasks, dumpsysTasks, target)
+                lastRecentsSource = if (merged.size > binderTasks.size) "binder+dumpsys" else "binder"
+                merged
+            }
+
+            binderTasks.isNotEmpty() -> {
+                lastRecentsSource = "binder"
+                binderTasks
+            }
+
+            dumpsysTasks.isNotEmpty() -> {
+                lastRecentsSource = "dumpsys"
+                dumpsysTasks
+            }
+
+            else -> {
+                lastRecentsSource = "empty"
+                emptyList()
+            }
+        }
+    }
+
+    override fun getTaskThumbnail(taskId: Int, maxWidth: Int, maxHeight: Int): ByteArray? {
+        if (taskId <= 0) {
+            snapshotMisses.incrementAndGet()
+            return null
+        }
+
+        val reqW = maxWidth.coerceIn(120, 720)
+        val reqH = maxHeight.coerceIn(120, 720)
+
+        val snapshot = fetchTaskSnapshotObject(taskId)
+        if (snapshot == null) {
+            snapshotMisses.incrementAndGet()
+            return null
+        }
+
+        val snapId = invokeLongGetter(snapshot, "getId") ?: -1L
+        val captureTime = invokeLongGetter(snapshot, "getCaptureTime") ?: -1L
+
+        val cached = snapshotByteCache[taskId]
+        if (cached != null &&
+            snapId >= 0L &&
+            captureTime >= 0L &&
+            cached.snapshotId == snapId &&
+            cached.captureTime == captureTime &&
+            cached.maxWidth >= reqW &&
+            cached.maxHeight >= reqH
+        ) {
+            // Release HardwareBuffer handle on the unused duplicate snapshot
+            closeSnapshotBufferQuietly(snapshot)
+            snapshotHits.incrementAndGet()
+            return cached.bytes
+        }
+
+        val bytes = encodeSnapshotToJpeg(snapshot, reqW, reqH)
+        if (bytes != null && bytes.isNotEmpty()) {
+            snapshotHits.incrementAndGet()
+            if (snapId >= 0L || captureTime >= 0L) {
+                trimByteCacheIfNeeded()
+                snapshotByteCache[taskId] = CachedThumb(
+                    snapshotId = snapId,
+                    captureTime = captureTime,
+                    bytes = bytes,
+                    maxWidth = reqW,
+                    maxHeight = reqH
+                )
+            }
+            return bytes
+        }
+
+        snapshotMisses.incrementAndGet()
+        return null
     }
 
     override fun switchToApp(
@@ -167,7 +253,7 @@ class SwitcherUserService : ISwitcherService.Stub {
             return true
         }
 
-        // Secondary: cached startActivityFromRecents via IActivityTaskManager (~2-8ms, works for cold/evicted tasks)
+        // Secondary: cached startActivityFromRecents via IActivityTaskManager (~2-8ms)
         if (taskId > 0 && startActivityFromRecentsViaBinder(taskId)) {
             lastSwitchMethod = "binder:startFromRecents"
             lastSwitchMs = SystemClock.elapsedRealtime() - t0
@@ -200,9 +286,12 @@ class SwitcherUserService : ISwitcherService.Stub {
 
     override fun getDiagnostics(): String {
         val wmScales = readAnimationScalesViaWm()?.joinToString(",") { "%.1f".format(it) } ?: "n/a"
+        val hits = snapshotHits.get()
+        val total = hits + snapshotMisses.get()
         return "uid=${android.os.Process.myUid()} sdk=${Build.VERSION.SDK_INT} " +
             "recents=$lastRecentsSource switch=$lastSwitchMethod(${lastSwitchMs}ms) " +
-            "wm=${wmService != null} scales=[$wmScales] zeroed=$animZeroedByUs"
+            "wm=${wmService != null} scales=[$wmScales] zeroed=$animZeroedByUs " +
+            "snapSig=[$snapshotSignatureSummary] snapHit=$hits/$total snapErr=$lastSnapshotError"
     }
 
     // -------------------------------------------------------------------------
@@ -211,6 +300,9 @@ class SwitcherUserService : ISwitcherService.Stub {
 
     @SuppressLint("PrivateApi", "BlockedPrivateApi")
     private fun cacheSystemServices() {
+        val snapGet = ArrayList<Pair<Any, Method>>()
+        val snapTake = ArrayList<Pair<Any, Method>>()
+
         // 1. IActivityTaskManager
         val atm = resolveActivityTaskManagerService()
         if (atm != null) {
@@ -218,6 +310,7 @@ class SwitcherUserService : ISwitcherService.Stub {
             atmMoveTaskMethod = findMoveTaskToFrontMethod(atm)
             atmStartFromRecentsMethod = findStartActivityFromRecentsMethod(atm)
             atmGetRecentTasksMethod = findGetRecentTasksMethod(atm)
+            collectSnapshotMethods(atm, snapGet, snapTake)
         }
 
         // 2. IActivityManager
@@ -226,7 +319,12 @@ class SwitcherUserService : ISwitcherService.Stub {
             amService = am
             amMoveTaskMethod = findMoveTaskToFrontMethod(am)
             amGetRecentTasksMethod = findGetRecentTasksMethod(am)
+            collectSnapshotMethods(am, snapGet, snapTake)
         }
+
+        getTaskSnapshotMethods = snapGet
+        takeTaskSnapshotMethods = snapTake
+        snapshotSignatureSummary = buildSnapshotSigSummary(snapGet, snapTake)
 
         // 3. IWindowManager (for ~0.5ms animation scale control)
         val wm = resolveWindowManagerService()
@@ -243,6 +341,45 @@ class SwitcherUserService : ISwitcherService.Stub {
                 null
             }
         }
+    }
+
+    private fun collectSnapshotMethods(
+        service: Any,
+        getOut: MutableList<Pair<Any, Method>>,
+        takeOut: MutableList<Pair<Any, Method>>
+    ) {
+        val methods = try {
+            service.javaClass.methods
+        } catch (_: Throwable) {
+            return
+        }
+        val sortedGet = methods
+            .filter { it.name == "getTaskSnapshot" }
+            .sortedByDescending { it.parameterTypes.size }
+        for (m in sortedGet) {
+            getOut.add(service to m)
+        }
+
+        val sortedTake = methods
+            .filter { it.name == "takeTaskSnapshot" }
+            .sortedByDescending { it.parameterTypes.size }
+        for (m in sortedTake) {
+            takeOut.add(service to m)
+        }
+    }
+
+    private fun buildSnapshotSigSummary(
+        getList: List<Pair<Any, Method>>,
+        takeList: List<Pair<Any, Method>>
+    ): String {
+        val parts = ArrayList<String>()
+        for ((_, m) in getList) {
+            parts.add("get(${m.parameterTypes.joinToString(",") { it.simpleName }})")
+        }
+        for ((_, m) in takeList) {
+            parts.add("take(${m.parameterTypes.joinToString(",") { it.simpleName }})")
+        }
+        return if (parts.isEmpty()) "none" else parts.joinToString(";")
     }
 
     @SuppressLint("PrivateApi", "BlockedPrivateApi")
@@ -299,7 +436,6 @@ class SwitcherUserService : ISwitcherService.Stub {
 
     private fun findGetRecentTasksMethod(service: Any): Method? {
         val methods = service.javaClass.methods.filter { it.name == "getRecentTasks" }
-        // Prefer 3-arg (maxNum, flags, userId), then 2-arg (maxNum, flags)
         return methods.firstOrNull { m ->
             val p = m.parameterTypes
             p.size == 3 &&
@@ -342,13 +478,205 @@ class SwitcherUserService : ISwitcherService.Stub {
     }
 
     // -------------------------------------------------------------------------
-    // Cached Binder: getRecentTasks (Full List)
+    // TaskSnapshot Reflection & Encoding (Android 11–16)
+    // -------------------------------------------------------------------------
+
+    @SuppressLint("PrivateApi", "BlockedPrivateApi")
+    private fun fetchTaskSnapshotObject(taskId: Int): Any? {
+        // 1. Primary: getTaskSnapshot overloads
+        for ((svc, method) in getTaskSnapshotMethods) {
+            val p = method.parameterTypes
+            val attempts: List<Array<Any?>> = when {
+                p.size == 3 &&
+                    p[0] == Int::class.javaPrimitiveType &&
+                    p[1] == Boolean::class.javaPrimitiveType &&
+                    p[2] == Boolean::class.javaPrimitiveType -> listOf(
+                    arrayOf(taskId, false, false), // cached full-res (fastest)
+                    arrayOf(taskId, false, true),  // takeSnapshotIfNeeded
+                    arrayOf(taskId, true, false)   // cached low-res fallback
+                )
+
+                p.size == 2 &&
+                    p[0] == Int::class.javaPrimitiveType &&
+                    p[1] == Boolean::class.javaPrimitiveType -> listOf(
+                    arrayOf(taskId, false), // full-res
+                    arrayOf(taskId, true)   // low-res fallback
+                )
+
+                p.size == 2 &&
+                    p[0] == Int::class.javaPrimitiveType &&
+                    p[1] == Int::class.javaPrimitiveType -> listOf(
+                    arrayOf(taskId, 0), // high-res
+                    arrayOf(taskId, 1)  // low-res fallback
+                )
+
+                p.size == 1 && p[0] == Int::class.javaPrimitiveType -> listOf(
+                    arrayOf(taskId)
+                )
+
+                else -> emptyList()
+            }
+
+            for (args in attempts) {
+                try {
+                    val snap = method.invoke(svc, *args)
+                    if (snap != null) return snap
+                } catch (t: Throwable) {
+                    val msg = t.cause?.message ?: t.message ?: t.javaClass.simpleName
+                    lastSnapshotError = msg.take(80)
+                }
+            }
+        }
+
+        // 2. Secondary fallback: takeTaskSnapshot overloads
+        for ((svc, method) in takeTaskSnapshotMethods) {
+            val p = method.parameterTypes
+            val args: Array<Any?>? = when {
+                p.size == 2 &&
+                    p[0] == Int::class.javaPrimitiveType &&
+                    p[1] == Boolean::class.javaPrimitiveType -> arrayOf(taskId, true)
+
+                p.size == 1 && p[0] == Int::class.javaPrimitiveType -> arrayOf(taskId)
+                else -> null
+            }
+            if (args != null) {
+                try {
+                    val snap = method.invoke(svc, *args)
+                    if (snap != null) return snap
+                } catch (t: Throwable) {
+                    val msg = t.cause?.message ?: t.message ?: t.javaClass.simpleName
+                    lastSnapshotError = msg.take(80)
+                }
+            }
+        }
+
+        return null
+    }
+
+    @SuppressLint("PrivateApi", "BlockedPrivateApi")
+    private fun extractHardwareBuffer(snapshot: Any): HardwareBuffer? {
+        try {
+            val method = snapshot.javaClass.getMethod("getHardwareBuffer")
+            val hb = method.invoke(snapshot)
+            if (hb is HardwareBuffer) return hb
+        } catch (_: Throwable) {
+        }
+        try {
+            val method = snapshot.javaClass.getMethod("getSnapshot")
+            val hb = method.invoke(snapshot)
+            if (hb is HardwareBuffer) return hb
+        } catch (_: Throwable) {
+        }
+        return null
+    }
+
+    @SuppressLint("PrivateApi", "BlockedPrivateApi")
+    private fun extractColorSpace(snapshot: Any): ColorSpace? {
+        return try {
+            val method = snapshot.javaClass.getMethod("getColorSpace")
+            method.invoke(snapshot) as? ColorSpace
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    @SuppressLint("PrivateApi", "BlockedPrivateApi")
+    private fun invokeLongGetter(target: Any, name: String): Long? {
+        return try {
+            val m = target.javaClass.getMethod(name)
+            (m.invoke(target) as? Number)?.toLong()
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun closeSnapshotBufferQuietly(snapshot: Any) {
+        try {
+            extractHardwareBuffer(snapshot)?.close()
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun encodeSnapshotToJpeg(snapshot: Any, maxWidth: Int, maxHeight: Int): ByteArray? {
+        val hb = extractHardwareBuffer(snapshot) ?: return null
+        val colorSpace = extractColorSpace(snapshot)
+        var hwBitmap: Bitmap? = null
+        var swBitmap: Bitmap? = null
+        var scaled: Bitmap? = null
+        return try {
+            if (hb.isClosed || hb.width <= 0 || hb.height <= 0) return null
+            hwBitmap = Bitmap.wrapHardwareBuffer(hb, colorSpace) ?: return null
+            swBitmap = hwBitmap.copy(Bitmap.Config.RGB_565, false)
+                ?: hwBitmap.copy(Bitmap.Config.ARGB_8888, false)
+                ?: return null
+            scaled = downscaleToRgb565(swBitmap, maxWidth, maxHeight)
+            val baos = ByteArrayOutputStream(24 * 1024)
+            val ok = scaled.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, baos)
+            if (ok) baos.toByteArray() else null
+        } catch (t: Throwable) {
+            lastSnapshotError = (t.message ?: t.javaClass.simpleName).take(80)
+            null
+        } finally {
+            if (scaled != null && !scaled.isRecycled) {
+                scaled.recycle()
+            }
+            if (swBitmap != null && !swBitmap.isRecycled) {
+                swBitmap.recycle()
+            }
+            if (hwBitmap != null && !hwBitmap.isRecycled) {
+                hwBitmap.recycle()
+            }
+            try {
+                hb.close()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun downscaleToRgb565(
+        source: Bitmap,
+        maxWidth: Int,
+        maxHeight: Int
+    ): Bitmap {
+        val srcW = source.width.coerceAtLeast(1)
+        val srcH = source.height.coerceAtLeast(1)
+        val scale = min(
+            min(maxWidth.toFloat() / srcW.toFloat(), maxHeight.toFloat() / srcH.toFloat()),
+            1.0f
+        )
+        val dstW = (srcW * scale).roundToInt().coerceAtLeast(1)
+        val dstH = (srcH * scale).roundToInt().coerceAtLeast(1)
+
+        val output = Bitmap.createBitmap(dstW, dstH, Bitmap.Config.RGB_565)
+        val canvas = Canvas(output)
+        val paint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.DITHER_FLAG)
+        canvas.drawBitmap(
+            source,
+            Rect(0, 0, srcW, srcH),
+            Rect(0, 0, dstW, dstH),
+            paint
+        )
+        return output
+    }
+
+    private fun trimByteCacheIfNeeded() {
+        if (snapshotByteCache.size <= MAX_SNAPSHOT_BYTE_CACHE) return
+        val iterator = snapshotByteCache.entries.iterator()
+        var toRemove = snapshotByteCache.size - MAX_SNAPSHOT_BYTE_CACHE + 4
+        while (iterator.hasNext() && toRemove > 0) {
+            iterator.next()
+            iterator.remove()
+            toRemove--
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Cached Binder: getRecentTasks (Complete List)
     // -------------------------------------------------------------------------
 
     private fun fetchRecentTasksViaBinder(maxCount: Int): List<RecentTaskInfo> {
-        val fetchLimit = (maxCount * 3).coerceAtLeast(50)
+        val fetchLimit = (maxCount * 3).coerceAtLeast(100)
 
-        // 1. Try cached IActivityTaskManager
         val atm = atmService
         val atmMethod = atmGetRecentTasksMethod
         if (atm != null && atmMethod != null) {
@@ -357,7 +685,6 @@ class SwitcherUserService : ISwitcherService.Stub {
             if (mapped.isNotEmpty()) return mapped
         }
 
-        // 2. Try cached IActivityManager
         val am = amService
         val amMethod = amGetRecentTasksMethod
         if (am != null && amMethod != null) {
@@ -370,9 +697,8 @@ class SwitcherUserService : ISwitcherService.Stub {
     }
 
     private fun invokeCachedGetRecentTasks(service: Any, method: Method, maxNum: Int): List<*> {
-        // RECENT_WITH_EXCLUDED (0x1) ensures apps with FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS
-        // or HyperOS floating/singleInstance windows are NOT hidden.
-        val flags = ActivityManager.RECENT_WITH_EXCLUDED
+        // RECENT_WITH_EXCLUDED | RECENT_IGNORE_UNAVAILABLE (0x3) BEFORE filtering excluded pkgs
+        val flags = ActivityManager.RECENT_WITH_EXCLUDED or ActivityManager.RECENT_IGNORE_UNAVAILABLE
         val userId = 0
 
         val result = try {
@@ -428,22 +754,32 @@ class SwitcherUserService : ISwitcherService.Stub {
         return out
     }
 
-    private fun mergeUniqueTasks(
+    private fun mergeEnrichingTasks(
         primary: List<RecentTaskInfo>,
         supplement: List<RecentTaskInfo>,
         maxCount: Int
     ): List<RecentTaskInfo> {
-        val out = ArrayList<RecentTaskInfo>(maxCount)
-        val seen = HashSet<String>(maxCount * 2)
+        val merged = LinkedHashMap<String, RecentTaskInfo>(maxCount)
         for (t in primary) {
-            if (out.size >= maxCount) break
-            if (seen.add(t.packageName)) out.add(t)
+            if (merged.size >= maxCount) break
+            merged.putIfAbsent(t.packageName, t)
         }
         for (t in supplement) {
-            if (out.size >= maxCount) break
-            if (seen.add(t.packageName)) out.add(t)
+            val existing = merged[t.packageName]
+            if (existing == null) {
+                if (merged.size < maxCount) {
+                    merged[t.packageName] = t
+                }
+            } else {
+                val id = if (existing.taskId > 0) existing.taskId else t.taskId
+                val cmp = if (existing.componentName.isNotBlank()) existing.componentName else t.componentName
+                val ts = maxOf(existing.lastActiveTime, t.lastActiveTime)
+                if (id != existing.taskId || cmp != existing.componentName || ts != existing.lastActiveTime) {
+                    merged[t.packageName] = existing.copy(taskId = id, componentName = cmp, lastActiveTime = ts)
+                }
+            }
         }
-        return out
+        return merged.values.toList()
     }
 
     private fun isHomeOrRecentsTask(task: ActivityManager.RecentTaskInfo): Boolean {
@@ -639,7 +975,6 @@ class SwitcherUserService : ISwitcherService.Stub {
             restoreFuture = null
 
             if (!animZeroedByUs) {
-                // Fast path (~0.5ms): direct IWindowManager Binder IPC
                 val scales = readAnimationScalesViaWm()
                 if (scales != null && scales.size >= 2) {
                     val winZero = scales[0] == 0f
@@ -652,14 +987,13 @@ class SwitcherUserService : ISwitcherService.Stub {
                     }
                     savedScales = scales.copyOf()
                     val zeroed = scales.copyOf()
-                    zeroed[0] = 0f // window_animation_scale
-                    zeroed[1] = 0f // transition_animation_scale
+                    zeroed[0] = 0f
+                    zeroed[1] = 0f
                     if (writeAnimationScalesViaWm(zeroed)) {
                         animZeroedByUs = true
                         animZeroedViaWm = true
                     }
                 } else {
-                    // Fallback: Settings.Global (only if IWindowManager unavailable)
                     val origWin = readGlobalSetting(KEY_WINDOW_ANIM)
                     val origTrans = readGlobalSetting(KEY_TRANSITION_ANIM)
                     val winIsZero = isZeroScale(origWin)
@@ -761,5 +1095,7 @@ class SwitcherUserService : ISwitcherService.Stub {
         private const val TAG = "SnapSwitchUserSvc"
         private const val KEY_WINDOW_ANIM = Settings.Global.WINDOW_ANIMATION_SCALE
         private const val KEY_TRANSITION_ANIM = Settings.Global.TRANSITION_ANIMATION_SCALE
+        private const val JPEG_QUALITY = 82
+        private const val MAX_SNAPSHOT_BYTE_CACHE = 32
     }
 }

@@ -3,7 +3,11 @@
 # Run either from a host connected via `adb` OR directly on the tablet (Termux + `rish`).
 set -euo pipefail
 
-APK_PATH="${1:-app/build/outputs/apk/release/app-release.apk}"
+DEFAULT_APK="app/build/outputs/apk/release/app-release.apk"
+if [[ ! -f "$DEFAULT_APK" && -f "releases/SnapSwitch-v1.0.4-release.apk" ]]; then
+  DEFAULT_APK="releases/SnapSwitch-v1.0.4-release.apk"
+fi
+APK_PATH="${1:-$DEFAULT_APK}"
 PKG="com.snapswitch"
 SVC="com.snapswitch/com.snapswitch.service.SnapSwitchAccessibilityService"
 
@@ -28,7 +32,7 @@ echo "HyperOS/MIUI: $(run_shell getprop ro.miui.ui.version.name)"
 run_shell wm size
 run_shell wm density
 
-echo "=== 2. Install Release APK ==="
+echo "=== 2. Install Release APK ($APK_PATH) ==="
 if command -v adb >/dev/null 2>&1 && adb get-state >/dev/null 2>&1; then
   adb push "$APK_PATH" /sdcard/Download/SnapSwitch-release.apk
   adb install -r "$APK_PATH"
@@ -63,7 +67,8 @@ sleep 1
 run_shell am broadcast -a com.snapswitch.ACTION_VERIFY_OVERLAY --es mode recents
 sleep 1
 run_shell am broadcast -a com.snapswitch.ACTION_VERIFY_OVERLAY --es mode preview
-sleep 1
+# Wait for async Shizuku TaskSnapshot fetches to populate thumbnails and log hit rate
+sleep 2
 run_shell am broadcast -a com.snapswitch.ACTION_VERIFY_OVERLAY --es mode dismiss
 
 echo "=== 6. Logcat Health (SnapSwitchVerify + Fatal Exceptions) ==="

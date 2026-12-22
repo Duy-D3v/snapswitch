@@ -125,4 +125,82 @@ class RecentsParserTest {
         assertEquals("com.app.two", limited[1].packageName)
         assertEquals("com.app.two/com.app.two.HomeActivity", limited[1].componentName)
     }
+
+    @Test
+    fun parsesFullHyperOsVisiblePlusRecentSectionsWithEnrichment() {
+        val fullHyperOsDumpsys = """
+            ACTIVITY MANAGER RECENT TASKS (dumpsys activity recents)
+            mRecentsUid=10142
+            mRecentsComponent=ComponentInfo{com.miui.home/com.miui.home.recents.RecentsActivity}
+            Visible recent tasks (most recent first):
+              * Visible recent task #0: Task{100001 #601 type=standard A=10301:com.google.android.apps.antigravity U=0 sz=1}
+                pkg=com.google.android.apps.antigravity
+              * Visible recent task #1: Task{100002 #602 type=standard A=10111:com.miui.gallery U=0 sz=1}
+                pkg=com.miui.gallery
+              * Visible recent task #2: Task{100003 #603 type=standard A=10302:com.example.universalinstaller U=0 sz=1}
+                pkg=com.example.universalinstaller
+              * Visible recent task #3: Task{100004 #604 type=standard A=10303:io.github.sds100.keymapper U=0 sz=1}
+                pkg=io.github.sds100.keymapper
+              * Visible recent task #4: Task{100005 #605 type=standard A=10256:com.android.chrome U=0 sz=1}
+                pkg=com.android.chrome
+              * Visible recent task #5: Task{100006 #606 type=standard A=10304:com.github.android U=0 sz=1}
+                pkg=com.github.android
+            Recent tasks:
+              * Recent #0: Task{100001 #601 type=standard A=10301:com.google.android.apps.antigravity U=0 visible=true sz=1}
+                topActivity=ComponentInfo{com.google.android.apps.antigravity/.MainActivity}
+                lastActiveTime=1734829999000
+              * Recent #1: Task{100002 #602 type=standard A=10111:com.miui.gallery U=0 visible=false sz=1}
+                realActivity=ComponentInfo{com.miui.gallery/.activity.HomePageActivity}
+                lastActiveTime=1734829980000
+              * Recent #2: Task{100000 #599 type=home A=10142:com.miui.home U=0 visible=false sz=1}
+                realActivity=ComponentInfo{com.miui.home/com.miui.home.launcher.Launcher}
+              * Recent #3: Task{100003 #603 type=standard A=10302:com.example.universalinstaller U=0 visible=false sz=1}
+                realActivity=com.example.universalinstaller/.InstallActivity
+                lastActiveTime=1734829970000
+              * Recent #4: Task{100004 #604 type=standard A=10303:io.github.sds100.keymapper U=0 visible=false sz=1}
+                topActivity=ComponentInfo{io.github.sds100.keymapper/.BaseActivity}
+                lastActiveTime=1734829960000
+              * Recent #5: Task{100005 #605 type=standard A=10256:com.android.chrome U=0 visible=false sz=1}
+                topActivity=ComponentInfo{com.android.chrome/org.chromium.chrome.browser.ChromeTabbedActivity}
+                lastActiveTime=1734829950000
+              * Recent #6: Task{100006 #606 type=standard A=10304:com.github.android U=0 visible=false sz=1}
+                topActivity=ComponentInfo{com.github.android/.main.MainActivity}
+                lastActiveTime=1734829940000
+              * Recent #7: Task{100007 #607 type=standard A=10399:com.snapswitch U=0 visible=false sz=1}
+                realActivity=ComponentInfo{com.snapswitch/com.snapswitch.ui.MainActivity}
+              * Recent #8: Task{100008 #608 type=standard A=10290:com.termux U=0 visible=false sz=1}
+                baseIntent=Intent { act=android.intent.action.MAIN cmp=com.termux/.app.TermuxActivity }
+                lastActiveTime=1734829930000
+              * Recent #9: Task{100009 #609 type=standard A=10305:com.google.android.apps.bard U=0 visible=false sz=1}
+                realActivity=ComponentInfo{com.google.android.apps.bard/.shellapp.BardEntryPointActivity}
+                lastActiveTime=1734829920000
+        """.trimIndent()
+
+        val parsed = RecentsParser.parse(fullHyperOsDumpsys)
+
+        assertEquals(8, parsed.size)
+        assertEquals(
+            listOf(
+                "com.google.android.apps.antigravity",
+                "com.miui.gallery",
+                "com.example.universalinstaller",
+                "io.github.sds100.keymapper",
+                "com.android.chrome",
+                "com.github.android",
+                "com.termux",
+                "com.google.android.apps.bard"
+            ),
+            parsed.map { it.packageName }
+        )
+
+        // Verify enrichment from Recent #N onto earlier Visible recent task entries
+        assertEquals(601, parsed[0].taskId)
+        assertEquals("com.google.android.apps.antigravity/.MainActivity", parsed[0].componentName)
+        assertEquals(1734829999000L, parsed[0].lastActiveTime)
+
+        assertEquals(608, parsed[6].taskId)
+        assertEquals("com.termux/.app.TermuxActivity", parsed[6].componentName)
+        assertEquals(609, parsed[7].taskId)
+        assertEquals("com.google.android.apps.bard/.shellapp.BardEntryPointActivity", parsed[7].componentName)
+    }
 }
