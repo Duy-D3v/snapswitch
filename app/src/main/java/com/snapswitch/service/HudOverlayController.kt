@@ -62,10 +62,10 @@ class HudOverlayController(
     private val rightChevron: TextView
     private val scrollView: HorizontalScrollView
     private val stripLayout: LinearLayout
-    private val trailingSpacer: View
     private val dotsRow: LinearLayout
     private val emptyStateText: TextView
 
+    private val pageSlots = ArrayList<PageSlot>(4)
     private val cardSlots = ArrayList<CardSlot>(INITIAL_SLOTS)
     private val dotViews = ArrayList<View>(8)
     private val pageInterpolator = PathInterpolator(0.2f, 0f, 0f, 1f)
@@ -76,15 +76,28 @@ class HudOverlayController(
     private var activeCount: Int = 0
     private var currentSelectedIndex: Int = -1
     private var currentCardWidthPx: Int = dp(192)
-    private var currentCardsPerPage: Int = 6
+    private var currentColumnsPerRow: Int = 6
+    private var currentRowsPerPage: Int = 1
+    private var currentCardsPerPage: Int = 12
     private var currentTotalPages: Int = 0
     private var currentPage: Int = 0
     private var currentPageStridePx: Int = 0
     private var currentThumbEnabled: Boolean = true
     private var pageScrollAnimator: ObjectAnimator? = null
     private var touchDownX: Float = 0f
+    private var hoverArmed: Boolean = false
+    private var lastHoverRawX: Float = Float.NaN
+    private var lastHoverRawY: Float = Float.NaN
+    private val hoverMoveSlopPx: Float = dp(4).toFloat()
 
     var onPageNavigated: ((Int) -> Unit)? = null
+    var onCardHovered: ((Int) -> Unit)? = null
+
+    private class PageSlot(
+        val root: LinearLayout,
+        val row1: LinearLayout,
+        val row2: LinearLayout
+    )
 
     private class CardSlot(
         val root: LinearLayout,
@@ -97,7 +110,8 @@ class HudOverlayController(
         val selectedBg: GradientDrawable,
         val normalBg: GradientDrawable,
         val placeholderBg: GradientDrawable,
-        var boundPackageName: String? = null
+        var boundPackageName: String? = null,
+        var boundIndex: Int = -1
     )
 
     init {
@@ -130,6 +144,7 @@ class HudOverlayController(
                 }
             }
             visibility = View.GONE
+            setOnHoverListener { _, event -> handlePointerHover(event, cardIndex = -1) }
         }
 
         panelColumn = LinearLayout(context).apply {
@@ -151,6 +166,7 @@ class HudOverlayController(
                 bottomMargin = dp(8)
             }
             visibility = View.GONE
+            setOnHoverListener { _, event -> handlePointerHover(event, cardIndex = -1) }
         }
 
         pageBadgeView = TextView(context).apply {
@@ -183,6 +199,7 @@ class HudOverlayController(
                 marginEnd = dp(4)
             }
             visibility = View.GONE
+            setOnHoverListener { _, event -> handlePointerHover(event, cardIndex = -1) }
         }
 
         rightChevron = createChevronButton("›") {
@@ -192,6 +209,7 @@ class HudOverlayController(
                 marginStart = dp(4)
             }
             visibility = View.GONE
+            setOnHoverListener { _, event -> handlePointerHover(event, cardIndex = -1) }
         }
 
         scrollView = HorizontalScrollView(context).apply {
@@ -228,18 +246,11 @@ class HudOverlayController(
             )
         }
 
-        trailingSpacer = View(context).apply {
-            visibility = View.GONE
-            layoutParams = LinearLayout.LayoutParams(0, 1)
-        }
-
         for (index in 0 until INITIAL_SLOTS) {
             val slot = createCardSlot(index)
             slot.root.visibility = View.GONE
             cardSlots.add(slot)
-            stripLayout.addView(slot.root)
         }
-        stripLayout.addView(trailingSpacer)
 
         scrollView.addView(stripLayout)
         middleRow.addView(leftChevron)
@@ -256,6 +267,7 @@ class HudOverlayController(
                 topMargin = dp(10)
             }
             visibility = View.GONE
+            setOnHoverListener { _, event -> handlePointerHover(event, cardIndex = -1) }
         }
 
         panelColumn.addView(topBar)
@@ -270,6 +282,7 @@ class HudOverlayController(
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             setPadding(dp(24), dp(18), dp(24), dp(18))
             visibility = View.GONE
+            setOnHoverListener { _, event -> handlePointerHover(event, cardIndex = -1) }
         }
         rootContainer.addView(emptyStateText)
 
@@ -311,8 +324,11 @@ class HudOverlayController(
 
     fun isVisible(): Boolean = visible
 
+    fun getColumnsPerRow(): Int = currentColumnsPerRow
+
     fun getPaginationSummary(): String {
-        return "cardsPerPage=$currentCardsPerPage totalPages=$currentTotalPages activeCount=$activeCount page=$currentPage"
+        return "cols=$currentColumnsPerRow rows=$currentRowsPerPage cardsPerPage=$currentCardsPerPage " +
+            "totalPages=$currentTotalPages activeCount=$activeCount page=$currentPage"
     }
 
     fun show(
@@ -330,17 +346,19 @@ class HudOverlayController(
         val screenW = displayBounds.width().coerceAtLeast(dp(320))
         val screenH = displayBounds.height().coerceAtLeast(dp(320))
         val screenWidthDp = screenW / density
+        val screenHeightDp = screenH / density
         val isLandscape = screenW >= screenH
 
         val count = min(tasks.size, MAX_SLOTS)
         ensureSlots(count)
         activeCount = count
 
-        val cardsPerPage = HudPaginator.computeCardsPerPage(screenWidthDp, isLandscape)
-        val totalPages = HudPaginator.totalPages(count, cardsPerPage)
-        val showPaginationChrome = totalPages > 1
-        currentCardsPerPage = cardsPerPage
-        currentTotalPages = totalPages
+        val grid = HudPaginator.computeGrid(screenWidthDp, screenHeightDp, isLandscape, count)
+        val showPaginationChrome = grid.totalPages > 1
+        currentColumnsPerRow = grid.columns
+        currentRowsPerPage = grid.rows
+        currentCardsPerPage = grid.cardsPerPage
+        currentTotalPages = grid.totalPages
 
         val gapPx = dp(CARD_GAP_DP)
         val pageGapPx = dp(PAGE_GAP_DP)
@@ -350,10 +368,22 @@ class HudOverlayController(
         val maxViewportWidth = (maxPanelWidth - panelHorizontalPadding - chevronAllowance)
             .coerceAtLeast(dp(180))
 
-        val visibleCols = min(count.coerceAtLeast(1), cardsPerPage)
+        val visibleCols = if (grid.rows >= 2) grid.columns else min(count.coerceAtLeast(1), grid.columns)
         val targetCardWidth = if (isLandscape) dp(196) else dp(164)
         val availablePerCard = (maxViewportWidth - gapPx * (visibleCols - 1)) / visibleCols
-        val fitWidth = min(targetCardWidth, availablePerCard.coerceAtLeast(dp(120)))
+
+        val maxPanelHeight = (screenH * 0.84f).roundToInt()
+        val verticalChromePx = dp(24) +
+            (if (showPaginationChrome) dp(42) else 0) +
+            (if (grid.rows >= 2) dp(ROW_GAP_DP) else 0)
+        val maxCardHeight = ((maxPanelHeight - verticalChromePx) / grid.rows).coerceAtLeast(dp(100))
+        val maxThumbH = (maxCardHeight - dp(CARD_FOOTER_AND_PAD_DP)).coerceAtLeast(dp(64))
+        val maxWidthFromHeight = ((maxThumbH * 16) / 10) + dp(CARD_PAD_DP * 2)
+
+        val fitWidth = min(
+            min(targetCardWidth, availablePerCard.coerceAtLeast(dp(120))),
+            maxWidthFromHeight.coerceAtLeast(dp(120))
+        )
         currentCardWidthPx = fitWidth
 
         val thumbW = (fitWidth - dp(CARD_PAD_DP * 2)).coerceAtLeast(dp(96))
@@ -361,13 +391,21 @@ class HudOverlayController(
         val viewportWidthPx = visibleCols * fitWidth + (visibleCols - 1) * gapPx
         currentPageStridePx = viewportWidthPx + pageGapPx
 
+        // Detach cards from previous rows before re-distributing into page grids
+        for (pageSlot in pageSlots) {
+            pageSlot.row1.removeAllViews()
+            pageSlot.row2.removeAllViews()
+            pageSlot.row2.visibility = View.GONE
+            pageSlot.root.visibility = View.GONE
+        }
+
         if (count == 0) {
             panelColumn.visibility = View.GONE
             emptyStateText.visibility = View.VISIBLE
-            trailingSpacer.visibility = View.GONE
             for (slot in cardSlots) {
                 slot.root.visibility = View.GONE
                 slot.boundPackageName = null
+                slot.boundIndex = -1
             }
             currentPage = 0
         } else {
@@ -379,11 +417,23 @@ class HudOverlayController(
             svLp.height = ViewGroup.LayoutParams.WRAP_CONTENT
             scrollView.layoutParams = svLp
 
+            ensurePageSlots(grid.totalPages)
+            for (p in 0 until grid.totalPages) {
+                val pageSlot = pageSlots[p]
+                val pLp = pageSlot.root.layoutParams as LinearLayout.LayoutParams
+                pLp.width = viewportWidthPx
+                pLp.height = ViewGroup.LayoutParams.WRAP_CONTENT
+                pLp.marginEnd = if (p == grid.totalPages - 1) 0 else pageGapPx
+                pageSlot.root.layoutParams = pLp
+                pageSlot.root.visibility = View.VISIBLE
+            }
+
             for (i in 0 until cardSlots.size) {
                 val slot = cardSlots[i]
                 if (i >= count) {
                     slot.root.visibility = View.GONE
                     slot.boundPackageName = null
+                    slot.boundIndex = -1
                     continue
                 }
 
@@ -396,16 +446,25 @@ class HudOverlayController(
                 }
 
                 slot.boundPackageName = task.packageName
+                slot.boundIndex = i
 
-                val isEndOfPage = (i + 1) % cardsPerPage == 0
-                val isLastItem = i == count - 1
+                val pageIdx = i / grid.cardsPerPage
+                val indexInPage = i % grid.cardsPerPage
+                val rowIdx = indexInPage / grid.columns
+                val colIdx = indexInPage % grid.columns
+
+                val pageStart = pageIdx * grid.cardsPerPage
+                val itemsOnPage = min(grid.cardsPerPage, count - pageStart)
+                val itemsInRow = if (rowIdx == 0) {
+                    min(grid.columns, itemsOnPage)
+                } else {
+                    (itemsOnPage - grid.columns).coerceAtLeast(0)
+                }
+                val isLastInRow = colIdx == itemsInRow - 1
+
                 val lp = slot.root.layoutParams as LinearLayout.LayoutParams
                 lp.width = fitWidth
-                lp.marginEnd = when {
-                    isLastItem -> 0
-                    isEndOfPage -> pageGapPx
-                    else -> gapPx
-                }
+                lp.marginEnd = if (isLastInRow) 0 else gapPx
                 slot.root.layoutParams = lp
 
                 val thumbLp = slot.thumbContainer.layoutParams as LinearLayout.LayoutParams
@@ -433,18 +492,21 @@ class HudOverlayController(
                 slot.smallIconView.setImageDrawable(meta.icon)
                 slot.labelView.text = meta.label
                 slot.root.visibility = View.VISIBLE
+
+                val targetRow = if (rowIdx == 0) pageSlots[pageIdx].row1 else pageSlots[pageIdx].row2
+                targetRow.addView(slot.root)
             }
 
-            // Pad the final page so scrolling to (totalPages - 1) * pageStridePx aligns cleanly
-            val remainder = count % cardsPerPage
-            if (showPaginationChrome && remainder != 0) {
-                val missingSlots = visibleCols - remainder
-                val spacerLp = trailingSpacer.layoutParams as LinearLayout.LayoutParams
-                spacerLp.width = missingSlots * (fitWidth + gapPx)
-                trailingSpacer.layoutParams = spacerLp
-                trailingSpacer.visibility = View.VISIBLE
-            } else {
-                trailingSpacer.visibility = View.GONE
+            for (p in 0 until grid.totalPages) {
+                val pageSlot = pageSlots[p]
+                if (pageSlot.row2.childCount > 0) {
+                    val r2Lp = pageSlot.row2.layoutParams as LinearLayout.LayoutParams
+                    r2Lp.topMargin = dp(ROW_GAP_DP)
+                    pageSlot.row2.layoutParams = r2Lp
+                    pageSlot.row2.visibility = View.VISIBLE
+                } else {
+                    pageSlot.row2.visibility = View.GONE
+                }
             }
         }
 
@@ -454,7 +516,7 @@ class HudOverlayController(
         rightChevron.visibility = if (showPaginationChrome) View.VISIBLE else View.GONE
         dotsRow.visibility = if (showPaginationChrome) View.VISIBLE else View.GONE
         if (showPaginationChrome) {
-            ensureDotViews(totalPages)
+            ensureDotViews(grid.totalPages)
         }
 
         layoutParams.width = ViewGroup.LayoutParams.WRAP_CONTENT
@@ -463,6 +525,9 @@ class HudOverlayController(
         applyBlurRadius(enabled = true)
 
         val wasVisible = visible
+        if (!wasVisible) {
+            resetHoverState()
+        }
         rootContainer.visibility = View.VISIBLE
         visible = true
 
@@ -472,7 +537,7 @@ class HudOverlayController(
         }
 
         val clampedIndex = if (count > 0) selectedIndex.coerceIn(0, count - 1) else -1
-        val targetPage = if (clampedIndex >= 0) HudPaginator.pageForIndex(clampedIndex, cardsPerPage) else 0
+        val targetPage = if (clampedIndex >= 0) HudPaginator.pageForIndex(clampedIndex, grid.cardsPerPage) else 0
         currentPage = targetPage
         applySelectionVisuals(clampedIndex)
         updatePaginationChrome(clampedIndex, targetPage)
@@ -495,6 +560,8 @@ class HudOverlayController(
     }
 
     fun updateSelection(selectedIndex: Int) {
+        // Keyboard navigation takes control until the pointer actually moves again
+        hoverArmed = false
         if (!visible || activeCount <= 0) {
             currentSelectedIndex = selectedIndex
             return
@@ -513,6 +580,17 @@ class HudOverlayController(
         if (HudPaginator.shouldAnimatePageChange(previousPage, targetPage)) {
             scrollToPage(targetPage, animate = true)
         }
+    }
+
+    /**
+     * Windows-style mouse hover highlight update: snaps the white selection frame immediately
+     * without disarming hover tracking or triggering page scroll animations.
+     */
+    fun updateSelectionFromHover(selectedIndex: Int) {
+        if (!visible || activeCount <= 0) return
+        val clampedIndex = selectedIndex.coerceIn(0, activeCount - 1)
+        applySelectionVisuals(clampedIndex)
+        updatePaginationChrome(clampedIndex, currentPage)
     }
 
     /**
@@ -547,6 +625,7 @@ class HudOverlayController(
 
     fun hide() {
         cancelPageScrollAnimation()
+        resetHoverState()
         if (!attached) return
         visible = false
         currentSelectedIndex = -1
@@ -680,15 +759,90 @@ class HudOverlayController(
         pageScrollAnimator = null
     }
 
+    private fun handlePointerHover(event: MotionEvent, cardIndex: Int): Boolean {
+        if (!visible) return false
+        val action = event.actionMasked
+        if (action != MotionEvent.ACTION_HOVER_ENTER && action != MotionEvent.ACTION_HOVER_MOVE) {
+            return false
+        }
+        val rawX = event.rawX
+        val rawY = event.rawY
+        if (lastHoverRawX.isNaN() || lastHoverRawY.isNaN()) {
+            lastHoverRawX = rawX
+            lastHoverRawY = rawY
+            return cardIndex >= 0
+        }
+        if (!hoverArmed) {
+            val dx = rawX - lastHoverRawX
+            val dy = rawY - lastHoverRawY
+            if (dx * dx + dy * dy < hoverMoveSlopPx * hoverMoveSlopPx) {
+                return cardIndex >= 0
+            }
+            hoverArmed = true
+        }
+        lastHoverRawX = rawX
+        lastHoverRawY = rawY
+
+        if (hoverArmed && cardIndex in 0 until activeCount && cardIndex != currentSelectedIndex) {
+            val callback = onCardHovered
+            if (callback != null) {
+                callback.invoke(cardIndex)
+            } else {
+                updateSelectionFromHover(cardIndex)
+            }
+        }
+        return cardIndex >= 0
+    }
+
+    private fun resetHoverState() {
+        hoverArmed = false
+        lastHoverRawX = Float.NaN
+        lastHoverRawY = Float.NaN
+    }
+
+    private fun ensurePageSlots(needed: Int) {
+        while (pageSlots.size < needed) {
+            val row1 = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_HORIZONTAL or Gravity.CENTER_VERTICAL
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+            }
+            val row2 = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_HORIZONTAL or Gravity.CENTER_VERTICAL
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    topMargin = dp(ROW_GAP_DP)
+                }
+                visibility = View.GONE
+            }
+            val pageRoot = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER_HORIZONTAL or Gravity.CENTER_VERTICAL
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+                addView(row1)
+                addView(row2)
+                visibility = View.GONE
+            }
+            pageSlots.add(PageSlot(root = pageRoot, row1 = row1, row2 = row2))
+            stripLayout.addView(pageRoot)
+        }
+    }
+
     private fun ensureSlots(needed: Int) {
         val capped = min(needed, MAX_SLOTS)
-        var insertIndex = stripLayout.indexOfChild(trailingSpacer).coerceAtLeast(0)
         while (cardSlots.size < capped) {
             val slot = createCardSlot(cardSlots.size)
             slot.root.visibility = View.GONE
             cardSlots.add(slot)
-            stripLayout.addView(slot.root, insertIndex)
-            insertIndex++
         }
     }
 
@@ -776,7 +930,6 @@ class HudOverlayController(
             isClickable = true
             isFocusable = false
             layoutParams = LinearLayout.LayoutParams(currentCardWidthPx, ViewGroup.LayoutParams.WRAP_CONTENT)
-            setOnClickListener { onCardClicked(index) }
         }
 
         val placeholderBg = GradientDrawable(
@@ -808,6 +961,7 @@ class HudOverlayController(
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
             visibility = View.GONE
+            setOnHoverListener { _, event -> handlePointerHover(event, cardIndex = -1) }
         }
 
         val fallbackIconView = ImageView(context).apply {
@@ -858,7 +1012,7 @@ class HudOverlayController(
         footer.addView(labelView)
         cardRoot.addView(footer)
 
-        return CardSlot(
+        val slot = CardSlot(
             root = cardRoot,
             thumbContainer = thumbContainer,
             thumbView = thumbView,
@@ -868,8 +1022,17 @@ class HudOverlayController(
             labelView = labelView,
             selectedBg = selectedBg,
             normalBg = normalBg,
-            placeholderBg = placeholderBg
+            placeholderBg = placeholderBg,
+            boundIndex = index
         )
+        cardRoot.setOnClickListener {
+            val idx = slot.boundIndex
+            if (idx >= 0) onCardClicked(idx)
+        }
+        cardRoot.setOnHoverListener { _, event ->
+            handlePointerHover(event, cardIndex = slot.boundIndex)
+        }
+        return slot
     }
 
     private fun dp(value: Int): Int = (value * density).roundToInt()
@@ -878,8 +1041,10 @@ class HudOverlayController(
         const val MAX_SLOTS = 40
         private const val INITIAL_SLOTS = 12
         private const val CARD_GAP_DP = 10
+        private const val ROW_GAP_DP = 10
         private const val PAGE_GAP_DP = 16
         private const val CARD_PAD_DP = 6
+        private const val CARD_FOOTER_AND_PAD_DP = 46
         private const val UNSELECTED_THUMB_ALPHA = 0.88f
         private const val PAGE_SLIDE_DURATION_MS = 130L
         private const val CROSSFADE_DURATION_MS = 60L

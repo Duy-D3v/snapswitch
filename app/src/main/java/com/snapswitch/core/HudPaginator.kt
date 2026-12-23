@@ -3,13 +3,21 @@ package com.snapswitch.core
 import kotlin.math.max
 
 /**
- * Pure JVM pagination calculator for the horizontal card strip HUD.
- * Keeps card widths comfortable across tablet landscape/portrait orientations
- * and computes exact page indices without any Android framework dependency.
+ * Pure JVM pagination & 2-row grid calculator for the tablet Alt+Tab HUD.
+ * Keeps card widths comfortable across landscape/portrait orientations
+ * and computes exact row/page indices without any Android framework dependency.
  */
 object HudPaginator {
 
-    fun computeCardsPerPage(screenWidthDp: Float, isLandscape: Boolean): Int {
+    data class GridSpec(
+        val columns: Int,
+        val rows: Int,
+        val maxRowsPerPage: Int,
+        val cardsPerPage: Int,
+        val totalPages: Int
+    )
+
+    fun computeColumnsPerRow(screenWidthDp: Float, isLandscape: Boolean): Int {
         return if (isLandscape) {
             when {
                 screenWidthDp >= 1050f -> 6
@@ -24,6 +32,32 @@ object HudPaginator {
                 else -> 2
             }
         }
+    }
+
+    fun computeCardsPerPage(screenWidthDp: Float, isLandscape: Boolean): Int =
+        computeColumnsPerRow(screenWidthDp, isLandscape)
+
+    fun computeMaxRowsPerPage(screenHeightDp: Float): Int =
+        if (screenHeightDp >= 440f) 2 else 1
+
+    fun computeGrid(
+        screenWidthDp: Float,
+        screenHeightDp: Float,
+        isLandscape: Boolean,
+        itemCount: Int
+    ): GridSpec {
+        val cols = computeColumnsPerRow(screenWidthDp, isLandscape)
+        val maxRows = computeMaxRowsPerPage(screenHeightDp)
+        val cardsPerPage = cols * maxRows
+        val rows = if (itemCount > cols && maxRows >= 2) 2 else 1
+        val pages = totalPages(itemCount, cardsPerPage)
+        return GridSpec(
+            columns = cols,
+            rows = rows,
+            maxRowsPerPage = maxRows,
+            cardsPerPage = cardsPerPage,
+            totalPages = pages
+        )
     }
 
     fun totalPages(itemCount: Int, cardsPerPage: Int): Int {

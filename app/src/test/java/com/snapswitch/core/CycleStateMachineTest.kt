@@ -4,8 +4,10 @@ import com.snapswitch.core.CycleStateMachine.Action
 import com.snapswitch.core.CycleStateMachine.Companion.ACTION_DOWN
 import com.snapswitch.core.CycleStateMachine.Companion.ACTION_UP
 import com.snapswitch.core.CycleStateMachine.Companion.KEYCODE_ALT_LEFT
+import com.snapswitch.core.CycleStateMachine.Companion.KEYCODE_DPAD_DOWN
 import com.snapswitch.core.CycleStateMachine.Companion.KEYCODE_DPAD_LEFT
 import com.snapswitch.core.CycleStateMachine.Companion.KEYCODE_DPAD_RIGHT
+import com.snapswitch.core.CycleStateMachine.Companion.KEYCODE_DPAD_UP
 import com.snapswitch.core.CycleStateMachine.Companion.KEYCODE_ESCAPE
 import com.snapswitch.core.CycleStateMachine.Companion.KEYCODE_GRAVE
 import com.snapswitch.core.CycleStateMachine.Companion.KEYCODE_Q
@@ -168,5 +170,43 @@ class CycleStateMachineTest {
         assertEquals(Action.OpenHud(0), sm.onKeyEvent(ACTION_DOWN, KEYCODE_Q) { 1 }.action)
         assertEquals(Action.CommitSelection(0), sm.onCardClicked(0))
         assertFalse(sm.isHudVisible)
+    }
+
+    @Test
+    fun supportsVerticalDpadNavigationInTwoRowGridAndHoverCommit() {
+        val sm = CycleStateMachine()
+        sm.setColumnsPerRow(6)
+
+        // DPAD_UP/DOWN pass through untouched when HUD is closed
+        assertFalse(sm.onKeyEvent(ACTION_DOWN, KEYCODE_DPAD_DOWN).consumed)
+        assertFalse(sm.onKeyEvent(ACTION_DOWN, KEYCODE_DPAD_UP).consumed)
+
+        // Open HUD with 7 apps (row 1: 0..5, row 2: 6)
+        sm.onKeyEvent(ACTION_DOWN, KEYCODE_ALT_LEFT)
+        val open = sm.onKeyEvent(ACTION_DOWN, KEYCODE_TAB) { 7 }
+        assertEquals(Action.OpenHud(1), open.action)
+
+        // Jump from index 0 down to row 2 (index 6)
+        sm.setSelectedIndex(0)
+        val downFrom0 = sm.onKeyEvent(ACTION_DOWN, KEYCODE_DPAD_DOWN)
+        assertTrue(downFrom0.consumed)
+        assertEquals(Action.UpdateSelection(6), downFrom0.action)
+
+        // Jump from index 6 back up to index 0
+        val upFrom6 = sm.onKeyEvent(ACTION_DOWN, KEYCODE_DPAD_UP)
+        assertTrue(upFrom6.consumed)
+        assertEquals(Action.UpdateSelection(0), upFrom6.action)
+
+        // From index 3 down clamps to last item in shorter row 2 (index 6)
+        sm.setSelectedIndex(3)
+        val downFrom3 = sm.onKeyEvent(ACTION_DOWN, KEYCODE_DPAD_DOWN)
+        assertTrue(downFrom3.consumed)
+        assertEquals(Action.UpdateSelection(6), downFrom3.action)
+
+        // Hover selects index 4; releasing Alt commits index 4
+        sm.setSelectedIndex(4)
+        val release = sm.onKeyEvent(ACTION_UP, KEYCODE_ALT_LEFT)
+        assertTrue(release.consumed)
+        assertEquals(Action.CommitSelection(4), release.action)
     }
 }

@@ -41,6 +41,7 @@ class CycleStateMachine(
     private var shiftRightHeld: Boolean = false
     private var consumedTriggerDown: Boolean = false
     private var consumedEscapeDown: Boolean = false
+    private var columnsPerRow: Int = 1
 
     val isAltHeld: Boolean
         get() = altLeftHeld || altRightHeld
@@ -53,6 +54,10 @@ class CycleStateMachine(
     }
 
     fun getTriggerKeyCode(): Int = triggerKeyCode
+
+    fun setColumnsPerRow(columns: Int) {
+        columnsPerRow = columns.coerceAtLeast(1)
+    }
 
     /**
      * Processes a hardware key event.
@@ -96,6 +101,8 @@ class CycleStateMachine(
             return when (keyCode) {
                 KEYCODE_DPAD_RIGHT -> handleArrowKey(action, forward = true)
                 KEYCODE_DPAD_LEFT -> handleArrowKey(action, forward = false)
+                KEYCODE_DPAD_DOWN -> handleVerticalArrowKey(action, down = true)
+                KEYCODE_DPAD_UP -> handleVerticalArrowKey(action, down = false)
                 KEYCODE_ESCAPE -> handleEscapeKey(action)
                 else -> KeyResult(consumed = false, action = Action.None)
             }
@@ -225,6 +232,38 @@ class CycleStateMachine(
         }
     }
 
+    private fun handleVerticalArrowKey(action: Int, down: Boolean): KeyResult {
+        return when (action) {
+            ACTION_DOWN -> {
+                if (itemCount <= 0 || columnsPerRow <= 1) {
+                    return KeyResult(consumed = true, action = Action.None)
+                }
+                val base = if (selectedIndex in 0 until itemCount) selectedIndex else 0
+                val target = if (down) {
+                    val candidate = base + columnsPerRow
+                    val nextRowStart = ((base / columnsPerRow) + 1) * columnsPerRow
+                    when {
+                        candidate < itemCount -> candidate
+                        nextRowStart < itemCount -> itemCount - 1
+                        else -> -1
+                    }
+                } else {
+                    val candidate = base - columnsPerRow
+                    if (candidate >= 0) candidate else -1
+                }
+                if (target >= 0 && target != base) {
+                    selectedIndex = target
+                    KeyResult(consumed = true, action = Action.UpdateSelection(target))
+                } else {
+                    KeyResult(consumed = true, action = Action.None)
+                }
+            }
+
+            ACTION_UP -> KeyResult(consumed = true, action = Action.None)
+            else -> KeyResult(consumed = false, action = Action.None)
+        }
+    }
+
     private fun handleEscapeKey(action: Int): KeyResult {
         return when (action) {
             ACTION_DOWN -> {
@@ -315,6 +354,8 @@ class CycleStateMachine(
         const val ACTION_DOWN = 0
         const val ACTION_UP = 1
 
+        const val KEYCODE_DPAD_UP = 19
+        const val KEYCODE_DPAD_DOWN = 20
         const val KEYCODE_DPAD_LEFT = 21
         const val KEYCODE_DPAD_RIGHT = 22
         const val KEYCODE_Q = 45

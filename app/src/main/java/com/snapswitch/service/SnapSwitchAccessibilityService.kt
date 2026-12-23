@@ -265,6 +265,7 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
             onOutsideTapped = { handleOutsideTap() }
         ).also {
             it.onPageNavigated = { targetIndex -> handlePageNavigated(targetIndex) }
+            it.onCardHovered = { targetIndex -> handleCardHover(targetIndex) }
         }
         hudController.attach()
 
@@ -410,6 +411,7 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
                     switchExecutor.execute { ShizukuBridge.prepareZeroAnim(8000) }
                 }
                 hudController.show(activeTasks, act.initialIndex, prefs.thumbnailsEnabled)
+                stateMachine.setColumnsPerRow(hudController.getColumnsPerRow())
                 refreshOpenHudAsync(sessionId)
                 if (prefs.thumbnailsEnabled) {
                     fetchSnapshotsForTasksAsync(
@@ -553,6 +555,7 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
 
             mainHandler.post {
                 hudController.show(tasks, initial, prefs.thumbnailsEnabled)
+                stateMachine.setColumnsPerRow(hudController.getColumnsPerRow())
                 Log.i(
                     VERIFY_TAG,
                     "verify=preview count=${tasks.size} elapsedMs=$elapsed shizuku=${ShizukuBridge.getStatus()} " +
@@ -641,6 +644,14 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
         hudController.updateSelection(targetIndex)
     }
 
+    private fun handleCardHover(index: Int) {
+        if (!hudController.isVisible() || index !in activeTasks.indices) return
+        if (stateMachine.isHudVisible) {
+            stateMachine.setSelectedIndex(index)
+        }
+        hudController.updateSelectionFromHover(index)
+    }
+
     private fun handleCardClick(index: Int) {
         hudSessionId.incrementAndGet()
         val action = stateMachine.onCardClicked(index)
@@ -687,6 +698,7 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
                     activeTasks = fresh
                     stateMachine.updateItemCount(fresh.size)
                     hudController.show(fresh, stateMachine.selectedIndex, prefs.thumbnailsEnabled)
+                    stateMachine.setColumnsPerRow(hudController.getColumnsPerRow())
                     if (prefs.thumbnailsEnabled && fresh.isNotEmpty()) {
                         fetchSnapshotsForTasksAsync(
                             tasks = fresh,

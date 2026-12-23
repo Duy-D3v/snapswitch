@@ -110,4 +110,47 @@ class HudPaginatorTest {
         assertEquals(0, nextPage)
         assertTrue(HudPaginator.shouldAnimatePageChange(currentPage, nextPage))
     }
+
+    @Test
+    fun computesTwoRowTabletGridAndPagingThresholds() {
+        // Landscape tablet 1280x800dp: 6 cols x 2 rows = 12 cards per page
+        val singleRow = HudPaginator.computeGrid(1280f, 800f, isLandscape = true, itemCount = 6)
+        assertEquals(6, singleRow.columns)
+        assertEquals(1, singleRow.rows)
+        assertEquals(12, singleRow.cardsPerPage)
+        assertEquals(1, singleRow.totalPages)
+
+        val sevenApps = HudPaginator.computeGrid(1280f, 800f, isLandscape = true, itemCount = 7)
+        assertEquals(6, sevenApps.columns)
+        assertEquals(2, sevenApps.rows)
+        assertEquals(12, sevenApps.cardsPerPage)
+        assertEquals(1, sevenApps.totalPages)
+
+        val twelveApps = HudPaginator.computeGrid(1280f, 800f, isLandscape = true, itemCount = 12)
+        assertEquals(6, twelveApps.columns)
+        assertEquals(2, twelveApps.rows)
+        assertEquals(1, twelveApps.totalPages)
+
+        val thirteenApps = HudPaginator.computeGrid(1280f, 800f, isLandscape = true, itemCount = 13)
+        assertEquals(6, thirteenApps.columns)
+        assertEquals(2, thirteenApps.rows)
+        assertEquals(2, thirteenApps.totalPages)
+
+        val twentyFiveApps = HudPaginator.computeGrid(1280f, 800f, isLandscape = true, itemCount = 25)
+        assertEquals(3, twentyFiveApps.totalPages)
+
+        // Short screen height (< 440dp) stays single row
+        val shortScreen = HudPaginator.computeGrid(1280f, 400f, isLandscape = true, itemCount = 8)
+        assertEquals(1, shortScreen.maxRowsPerPage)
+        assertEquals(1, shortScreen.rows)
+        assertEquals(6, shortScreen.cardsPerPage)
+        assertEquals(2, shortScreen.totalPages)
+
+        // Portrait tablet 800x1200dp with 7 apps: 4 cols x 2 rows = 8 cards per page -> 1 page
+        val portraitSeven = HudPaginator.computeGrid(800f, 1200f, isLandscape = false, itemCount = 7)
+        assertEquals(4, portraitSeven.columns)
+        assertEquals(2, portraitSeven.rows)
+        assertEquals(8, portraitSeven.cardsPerPage)
+        assertEquals(1, portraitSeven.totalPages)
+    }
 }
