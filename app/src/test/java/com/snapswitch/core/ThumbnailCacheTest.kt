@@ -1,0 +1,70 @@
+package com.snapswitch.core
+
+import android.graphics.Bitmap
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34])
+class ThumbnailCacheTest {
+
+    @Test
+    fun snapshotAlwaysSupersedesScreenshotAndIsFreshSnapshotChecksSource() {
+        val cache = ThumbnailCache(maxEntries = 8)
+        val shotBmp = Bitmap.createBitmap(16, 16, Bitmap.Config.RGB_565)
+        val snapBmp = Bitmap.createBitmap(16, 16, Bitmap.Config.RGB_565)
+
+        cache.put(
+            taskId = 101,
+            packageName = "com.miui.gallery",
+            bitmap = shotBmp,
+            source = ThumbnailCache.ThumbSource.SCREENSHOT
+        )
+
+        assertTrue(cache.isFresh("com.miui.gallery", 10_000L))
+        assertFalse(cache.isFreshSnapshot("com.miui.gallery", 10_000L))
+        assertEquals(
+            ThumbnailCache.ThumbSource.SCREENSHOT,
+            cache.getSource(101, "com.miui.gallery")
+        )
+
+        cache.put(
+            taskId = 101,
+            packageName = "com.miui.gallery",
+            bitmap = snapBmp,
+            source = ThumbnailCache.ThumbSource.SNAPSHOT
+        )
+
+        assertTrue(cache.isFreshSnapshot("com.miui.gallery", 10_000L))
+        assertEquals(
+            ThumbnailCache.ThumbSource.SNAPSHOT,
+            cache.getSource(101, "com.miui.gallery")
+        )
+        assertEquals(snapBmp, cache.get(101, "com.miui.gallery"))
+    }
+
+    @Test
+    fun retainPackagesPurgesClosedAppsAndKeepsActiveOnes() {
+        val cache = ThumbnailCache(maxEntries = 8)
+        val bmpA = Bitmap.createBitmap(16, 16, Bitmap.Config.RGB_565)
+        val bmpB = Bitmap.createBitmap(16, 16, Bitmap.Config.RGB_565)
+
+        cache.put(1, "com.app.active", bmpA, ThumbnailCache.ThumbSource.SNAPSHOT)
+        cache.put(2, "com.app.closed", bmpB, ThumbnailCache.ThumbSource.SCREENSHOT)
+        assertEquals(2, cache.size())
+
+        cache.retainPackages(setOf("com.app.active"))
+
+        assertEquals(1, cache.size())
+        assertNotNull(cache.get(1, "com.app.active"))
+        assertNull(cache.get(2, "com.app.closed"))
+        assertNull(cache.getSource(2, "com.app.closed"))
+    }
+}

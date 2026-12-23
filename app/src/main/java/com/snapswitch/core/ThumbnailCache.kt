@@ -95,6 +95,32 @@ class ThumbnailCache(val maxEntries: Int = MAX_ENTRIES) {
         return (SystemClock.elapsedRealtime() - meta.updatedAtMs) <= maxAgeMs
     }
 
+    /**
+     * Returns true ONLY when the cached entry is a fresh system TaskSnapshot.
+     * Ensures a Tier-2 screenshot never blocks a real TaskSnapshot from overwriting it.
+     */
+    fun isFreshSnapshot(packageName: String, maxAgeMs: Long): Boolean {
+        val meta = entryMeta[packageName] ?: return false
+        if (meta.source != ThumbSource.SNAPSHOT) return false
+        val bmp = get(packageName) ?: return false
+        if (bmp.isRecycled) return false
+        return (SystemClock.elapsedRealtime() - meta.updatedAtMs) <= maxAgeMs
+    }
+
+    /**
+     * Purges cached thumbnails and metadata for packages no longer in the active recents list.
+     */
+    fun retainPackages(activePackages: Set<String>) {
+        val keys = cache.snapshot().keys
+        for (key in keys) {
+            if (key !in activePackages) {
+                cache.remove(key)
+            }
+        }
+        entryMeta.keys.retainAll(activePackages)
+        taskIdToPackage.entries.removeIf { (_, pkg) -> pkg !in activePackages }
+    }
+
     fun trimToSize(maxSize: Int) {
         val target = maxSize.coerceAtLeast(0)
         cache.trimToSize(target)

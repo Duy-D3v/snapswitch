@@ -9,6 +9,7 @@ import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -26,6 +27,7 @@ import com.snapswitch.core.SnapSwitchPrefs
 import com.snapswitch.core.ThumbnailCache
 import com.snapswitch.shizuku.ShizukuBridge
 import rikka.shizuku.Shizuku
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -85,12 +87,28 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
 
     private val isCapturingScreenshot = AtomicBoolean(false)
     private val hudSessionId = AtomicLong(0L)
+    private val launchableCache = ConcurrentHashMap<String, Pair<Boolean, Long>>()
 
     @Volatile
     private var activeTasks: List<RecentTaskInfo> = emptyList()
 
     @Volatile
     private var warmRecentsCache: List<RecentTaskInfo> = emptyList()
+
+    @Volatile
+    private var activeForegroundPackage: String? = null
+
+    @Volatile
+    private var isNonAppWindowActive: Boolean = false
+
+    @Volatile
+    private var hasShizukuRecentsSnapshot: Boolean = false
+
+    @Volatile
+    private var cachedHomePackage: String? = null
+
+    @Volatile
+    private var cachedHomeResolvedAtMs: Long = 0L
 
     @Volatile
     var hasKeyFilterCapability: Boolean = false
@@ -128,6 +146,8 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
     private val shizukuConnectListener: (ShizukuBridge.Status) -> Unit = { status ->
         if (status == ShizukuBridge.Status.CONNECTED) {
             scheduleRecentsWarmup(0L)
+        } else {
+            hasShizukuRecentsSnapshot = false
         }
     }
 
@@ -146,22 +166,22 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
     private val refreshRecentsRunnable = Runnable {
         recentsExecutor.execute {
             val fresh = fetchRecentsBlocking(prefs.maxApps)
-            if (fresh.isNotEmpty()) {
-                warmRecentsCache = fresh
-                updatePerfTelemetry(switchMs = null, mode = null, recentsCount = fresh.size)
-                if (prefs.thumbnailsEnabled &&
-                    !hudController.isVisible() &&
-                    ShizukuBridge.getStatus() == ShizukuBridge.Status.CONNECTED
-                ) {
-                    // Event-driven warmup for top missing background tasks (not a polling loop)
-                    fetchSnapshotsForTasksAsync(
-                        tasks = fresh.take(WARMUP_SNAPSHOT_COUNT),
-                        sessionId = hudSessionId.get(),
-                        priorityIndex = 0,
-                        requireVisibleHud = false,
-                        logHitRate = false
-                    )
-                }
+            warmRecentsCache = fresh
+            thumbnailCache.retainPackages(fresh.mapTo(HashSet(fresh.size * 2)) { it.packageName })
+            updatePerfTelemetry(switchMs = null, mode = null, recentsCount = fresh.size)
+            if (fresh.isNotEmpty() &&
+                prefs.thumbnailsEnabled &&
+                !hudController.isVisible() &&
+                ShizukuBridge.getStatus() == ShizukuBridge.Status.CONNECTED
+            ) {
+                // Event-driven warmup for top missing background tasks (not a polling loop)
+                fetchSnapshotsForTasksAsync(
+                    tasks = fresh.take(WARMUP_SNAPSHOT_COUNT),
+                    sessionId = hudSessionId.get(),
+                    priorityIndex = 0,
+                    requireVisibleHud = false,
+                    logHitRate = false
+                )
             }
         }
     }
@@ -310,11 +330,27 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
         val pkg = event.packageName?.toString()?.takeIf { it.isNotBlank() } ?: return
         val cls = event.className?.toString()
 
-        // Ignore own overlay/app, launchers, SystemUI, IME, and HyperOS floating bars WITHOUT cancelling pending capture
-        if (pkg == packageName || hudController.isVisible()) return
-        if (pkg in RecentsParser.DEFAULT_EXCLUDED_PACKAGES) return
-        if (isLikelySystemOverlay(pkg, cls)) return
+        if (hudController.isVisible()) {
+            cancelPendingCaptures()
+            return
+        }
 
+        // Non-app system surfaces (Home, App Drawer, Recents, SystemUI, SnapSwitch, non-launchable daemons)
+        if (isNonAppWindow(pkg, cls)) {
+            activeForegroundPackage = pkg
+            isNonAppWindowActive = true
+            cancelPendingCaptures()
+            return
+        }
+
+        // Transient overlays (IME, Toast, VolumeDialog, PopupWindow): abort pending capture without clobbering fg app
+        if (isLikelySystemOverlay(pkg, cls)) {
+            cancelPendingCaptures()
+            return
+        }
+
+        activeForegroundPackage = pkg
+        isNonAppWindowActive = false
         fallbackTracker.recordForeground(pkg, cls)
         scheduleRecentsWarmup(RECENTS_WARMUP_DEBOUNCE_MS)
 
@@ -542,7 +578,18 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
         recentsExecutor.execute {
             val t0 = SystemClock.elapsedRealtime()
             val shizukuTasks = ShizukuBridge.getRecentTasks(prefs.maxApps)
-            val tasks = fetchRecentsBlocking(prefs.maxApps)
+            val tasks = if (shizukuTasks != null) {
+                hasShizukuRecentsSnapshot = true
+                reorderWithCurrentForeground(sanitizeRecentTasks(shizukuTasks, prefs.maxApps), prefs.maxApps)
+            } else {
+                hasShizukuRecentsSnapshot = false
+                reorderWithCurrentForeground(
+                    sanitizeRecentTasks(fallbackTracker.getRecentTasks(prefs.maxApps), prefs.maxApps),
+                    prefs.maxApps
+                )
+            }
+            warmRecentsCache = tasks
+            thumbnailCache.retainPackages(tasks.mapTo(HashSet(tasks.size * 2)) { it.packageName })
             val elapsed = SystemClock.elapsedRealtime() - t0
             val source = if (shizukuTasks != null) "shizuku" else "fallback_mru"
 
@@ -554,9 +601,10 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
             )
             tasks.forEachIndexed { idx, task ->
                 val thumbSrc = thumbnailCache.getSource(task.taskId, task.packageName)?.name ?: "FALLBACK"
+                val label = if (::metadataCache.isInitialized) metadataCache.get(task.packageName).label else task.packageName
                 Log.i(
                     VERIFY_TAG,
-                    "  recent[$idx] taskId=${task.taskId} pkg=${task.packageName} " +
+                    "  recent[$idx] taskId=${task.taskId} label=\"$label\" pkg=${task.packageName} " +
                         "thumb=$thumbSrc cmp=${task.componentName}"
                 )
             }
@@ -617,17 +665,21 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
     private fun getInstantRecentSnapshot(): List<RecentTaskInfo> {
         val max = prefs.maxApps
         val warm = warmRecentsCache
-        val fallback = fallbackTracker.getRecentTasks(max)
-        if (warm.isEmpty()) return fallback
-        if (fallback.isEmpty()) return reorderWithCurrentForeground(warm, max)
-        return reorderWithCurrentForeground(mergeUnique(warm, fallback, max), max)
+        // When Shizuku is the active source of truth, NEVER merge stale Accessibility history
+        if (ShizukuBridge.getStatus() == ShizukuBridge.Status.CONNECTED && hasShizukuRecentsSnapshot) {
+            return reorderWithCurrentForeground(warm, max)
+        }
+        if (warm.isNotEmpty()) {
+            return reorderWithCurrentForeground(warm, max)
+        }
+        return sanitizeRecentTasks(fallbackTracker.getRecentTasks(max), max)
     }
 
     private fun refreshOpenHudAsync(sessionId: Long) {
         recentsExecutor.execute {
             val fresh = fetchRecentsBlocking(prefs.maxApps)
-            if (fresh.isEmpty()) return@execute
             warmRecentsCache = fresh
+            thumbnailCache.retainPackages(fresh.mapTo(HashSet(fresh.size * 2)) { it.packageName })
             updatePerfTelemetry(switchMs = null, mode = null, recentsCount = fresh.size)
             mainHandler.post {
                 if (!hudController.isVisible() || hudSessionId.get() != sessionId) return@post
@@ -635,7 +687,7 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
                     activeTasks = fresh
                     stateMachine.updateItemCount(fresh.size)
                     hudController.show(fresh, stateMachine.selectedIndex, prefs.thumbnailsEnabled)
-                    if (prefs.thumbnailsEnabled) {
+                    if (prefs.thumbnailsEnabled && fresh.isNotEmpty()) {
                         fetchSnapshotsForTasksAsync(
                             tasks = fresh,
                             sessionId = sessionId,
@@ -651,30 +703,32 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
 
     private fun fetchRecentsBlocking(maxCount: Int): List<RecentTaskInfo> {
         val shizukuTasks = ShizukuBridge.getRecentTasks(maxCount)
-        val fallbackTasks = fallbackTracker.getRecentTasks(maxCount)
-        val combined = when {
-            !shizukuTasks.isNullOrEmpty() && fallbackTasks.isNotEmpty() ->
-                mergeUnique(shizukuTasks, fallbackTasks, maxCount)
-            !shizukuTasks.isNullOrEmpty() -> shizukuTasks
-            else -> fallbackTasks
+        if (shizukuTasks != null) {
+            // Single source of truth: NEVER merge stale Accessibility history when Shizuku responded
+            hasShizukuRecentsSnapshot = true
+            val sanitized = sanitizeRecentTasks(shizukuTasks, maxCount)
+            return reorderWithCurrentForeground(sanitized, maxCount)
         }
-        return reorderWithCurrentForeground(combined, maxCount)
+        hasShizukuRecentsSnapshot = false
+        val sanitizedFallback = sanitizeRecentTasks(fallbackTracker.getRecentTasks(maxCount), maxCount)
+        return reorderWithCurrentForeground(sanitizedFallback, maxCount)
     }
 
-    private fun mergeUnique(
-        primary: List<RecentTaskInfo>,
-        secondary: List<RecentTaskInfo>,
+    private fun sanitizeRecentTasks(
+        tasks: List<RecentTaskInfo>,
         maxCount: Int
     ): List<RecentTaskInfo> {
-        val out = ArrayList<RecentTaskInfo>(maxCount)
-        val seen = HashSet<String>(maxCount * 2)
-        for (task in primary) {
+        if (tasks.isEmpty() || maxCount <= 0) return emptyList()
+        val excluded = buildExcludedPackages()
+        val out = ArrayList<RecentTaskInfo>(minOf(tasks.size, maxCount))
+        val seen = HashSet<String>(minOf(tasks.size, maxCount) * 2)
+        for (task in tasks) {
             if (out.size >= maxCount) break
-            if (seen.add(task.packageName)) out.add(task)
-        }
-        for (task in secondary) {
-            if (out.size >= maxCount) break
-            if (seen.add(task.packageName)) out.add(task)
+            val pkg = task.packageName
+            if (RecentsParser.isExcludedPackage(pkg, excluded)) continue
+            if (!isUserLaunchablePackage(pkg)) continue
+            if (!seen.add(pkg)) continue
+            out.add(task)
         }
         return out
     }
@@ -683,8 +737,11 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
         tasks: List<RecentTaskInfo>,
         maxCount: Int
     ): List<RecentTaskInfo> {
-        val fg = fallbackTracker.currentForegroundPackage
-        if (fg.isNullOrBlank() || fg in RecentsParser.DEFAULT_EXCLUDED_PACKAGES || tasks.isEmpty()) {
+        if (isNonAppWindowActive || tasks.isEmpty()) {
+            return tasks.take(maxCount)
+        }
+        val fg = activeForegroundPackage
+        if (fg.isNullOrBlank() || RecentsParser.isExcludedPackage(fg, buildExcludedPackages())) {
             return tasks.take(maxCount)
         }
         val idx = tasks.indexOfFirst { it.packageName == fg }
@@ -755,6 +812,7 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
 
     private fun cancelPendingCaptures() {
         capturePending = false
+        pendingCapturePackage = null
         pendingRetryPackage = null
         mainHandler.removeCallbacks(captureRunnable)
         mainHandler.removeCallbacks(captureRetryRunnable)
@@ -787,7 +845,8 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
                 if (!prefs.thumbnailsEnabled) break
                 if (requireVisibleHud && hudSessionId.get() != sessionId) break
                 if (task.taskId <= 0) continue
-                if (thumbnailCache.isFresh(task.packageName, SNAPSHOT_FRESHNESS_MS)) continue
+                // System TaskSnapshot always wins over Tier-2 screenshots
+                if (thumbnailCache.isFreshSnapshot(task.packageName, SNAPSHOT_FRESHNESS_MS)) continue
 
                 val bytes = ShizukuBridge.getTaskThumbnail(
                     taskId = task.taskId,
@@ -869,8 +928,13 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
     }
 
     private fun captureThumbnailForPackage(targetPkg: String, retryCount: Int) {
-        if (!prefs.thumbnailsEnabled || hudController.isVisible()) return
-        if (fallbackTracker.currentForegroundPackage != targetPkg) return
+        if (!prefs.thumbnailsEnabled ||
+            hudController.isVisible() ||
+            isNonAppWindowActive ||
+            activeForegroundPackage != targetPkg
+        ) {
+            return
+        }
         if (!isCapturingScreenshot.compareAndSet(false, true)) return
 
         try {
@@ -880,11 +944,28 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
                 object : TakeScreenshotCallback {
                     override fun onSuccess(screenshot: ScreenshotResult) {
                         try {
+                            // Double-check state AFTER capture before decoding or caching
+                            if (!prefs.thumbnailsEnabled ||
+                                hudController.isVisible() ||
+                                isNonAppWindowActive ||
+                                activeForegroundPackage != targetPkg
+                            ) {
+                                try {
+                                    screenshot.hardwareBuffer.close()
+                                } catch (_: Throwable) {
+                                }
+                                return
+                            }
                             val bmp = ThumbnailCache.decodeAndDownscale(
                                 screenshot.hardwareBuffer,
                                 screenshot.colorSpace
                             )
-                            if (bmp != null) {
+                            if (bmp != null &&
+                                prefs.thumbnailsEnabled &&
+                                !hudController.isVisible() &&
+                                !isNonAppWindowActive &&
+                                activeForegroundPackage == targetPkg
+                            ) {
                                 val taskId = warmRecentsCache.firstOrNull {
                                     it.packageName == targetPkg
                                 }?.taskId ?: -1
@@ -905,7 +986,9 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
                         if (errorCode == ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT &&
                             retryCount == 0 &&
                             prefs.thumbnailsEnabled &&
-                            fallbackTracker.currentForegroundPackage == targetPkg
+                            !hudController.isVisible() &&
+                            !isNonAppWindowActive &&
+                            activeForegroundPackage == targetPkg
                         ) {
                             pendingRetryPackage = targetPkg
                             mainHandler.removeCallbacks(captureRetryRunnable)
@@ -917,6 +1000,68 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
         } catch (_: Throwable) {
             isCapturingScreenshot.set(false)
         }
+    }
+
+    private fun isNonAppWindow(pkg: String, cls: String?): Boolean {
+        if (pkg == packageName) return true
+        if (RecentsParser.isExcludedPackage(pkg, buildExcludedPackages())) return true
+        if (cls != null) {
+            val lowerCls = cls.lowercase()
+            if (lowerCls.contains("recents") ||
+                lowerCls.contains("overview") ||
+                lowerCls.contains("launcher") ||
+                lowerCls.contains("appdrawer") ||
+                lowerCls.contains("taskstack") ||
+                lowerCls.contains("recentapps")
+            ) {
+                return true
+            }
+        }
+        return !isUserLaunchablePackage(pkg)
+    }
+
+    private fun buildExcludedPackages(): Set<String> {
+        val homePkg = resolveDefaultHomePackage()
+        return if (!homePkg.isNullOrBlank()) {
+            RecentsParser.DEFAULT_EXCLUDED_PACKAGES + homePkg
+        } else {
+            RecentsParser.DEFAULT_EXCLUDED_PACKAGES
+        }
+    }
+
+    private fun resolveDefaultHomePackage(): String? {
+        val now = SystemClock.elapsedRealtime()
+        if (cachedHomeResolvedAtMs > 0L && (now - cachedHomeResolvedAtMs) < LAUNCHABLE_CACHE_TTL_MS) {
+            return cachedHomePackage
+        }
+        val pkg = try {
+            val homeIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+            packageManager.resolveActivity(homeIntent, PackageManager.MATCH_DEFAULT_ONLY)
+                ?.activityInfo?.packageName
+        } catch (_: Throwable) {
+            null
+        }
+        cachedHomePackage = pkg
+        cachedHomeResolvedAtMs = now
+        return pkg
+    }
+
+    private fun isUserLaunchablePackage(pkg: String): Boolean {
+        if (pkg.isBlank()) return false
+        val now = SystemClock.elapsedRealtime()
+        launchableCache[pkg]?.let { (launchable, cachedAt) ->
+            if ((now - cachedAt) < LAUNCHABLE_CACHE_TTL_MS) return launchable
+        }
+        val launchable = try {
+            packageManager.getLaunchIntentForPackage(pkg) != null
+        } catch (_: Throwable) {
+            false
+        }
+        if (launchableCache.size > 128) {
+            launchableCache.clear()
+        }
+        launchableCache[pkg] = launchable to now
+        return launchable
     }
 
     private fun isLikelySystemOverlay(pkg: String, cls: String?): Boolean {
@@ -973,6 +1118,7 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
         private const val RECENTS_WARMUP_DEBOUNCE_MS = 100L
         private const val SNAPSHOT_FRESHNESS_MS = 1500L
         private const val WARMUP_SNAPSHOT_COUNT = 6
+        private const val LAUNCHABLE_CACHE_TTL_MS = 30_000L
 
         @Volatile
         var instance: SnapSwitchAccessibilityService? = null

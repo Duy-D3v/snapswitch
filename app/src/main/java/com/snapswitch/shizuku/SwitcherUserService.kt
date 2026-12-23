@@ -5,6 +5,8 @@ import android.app.ActivityManager
 import android.app.ActivityOptions
 import android.content.ComponentName
 import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.ColorSpace
@@ -44,8 +46,8 @@ import kotlin.system.exitProcess
  * - Direct IWindowManager.getAnimationScales / setAnimationScales (~0.5ms).
  * - Fetches live TaskSnapshot HardwareBuffers via IActivityTaskManager.getTaskSnapshot(...)
  *   across Android 11–16 overloads, downscaled to RGB_565 JPEG (~15–30 KB).
- * - Always merges Binder recents (RECENT_WITH_EXCLUDED | RECENT_IGNORE_UNAVAILABLE, ceiling 100)
- *   with full `dumpsys activity recents` parsing so HyperOS never drops older open apps.
+ * - Fetches recent tasks via Binder IPC (RECENT_IGNORE_UNAVAILABLE only, NEVER RECENT_WITH_EXCLUDED)
+ *   with strict exclude/type/launchable-app filtering and clean dumpsys fallback.
  */
 @Keep
 class SwitcherUserService : ISwitcherService.Stub {
@@ -91,8 +93,12 @@ class SwitcherUserService : ISwitcherService.Stub {
     )
 
     private val snapshotByteCache = ConcurrentHashMap<Int, CachedThumb>()
+    private val launchableCache = ConcurrentHashMap<String, Pair<Boolean, Long>>()
     private val snapshotHits = AtomicInteger(0)
     private val snapshotMisses = AtomicInteger(0)
+
+    @Volatile private var cachedHomePackage: String? = null
+    @Volatile private var cachedHomeResolvedAtMs: Long = 0L
 
     @Volatile private var snapshotSignatureSummary: String = "none"
     @Volatile private var lastSnapshotError: String = "none"
@@ -142,40 +148,25 @@ class SwitcherUserService : ISwitcherService.Stub {
     override fun getRecentTasks(maxCount: Int): List<RecentTaskInfo> {
         val target = maxCount.coerceIn(1, 40)
 
-        // Primary: Cached Binder IPC with large ceiling before filtering
+        // Primary: Cached Binder IPC without RECENT_WITH_EXCLUDED (exact system-visible recents)
         val binderTasks = fetchRecentTasksViaBinder(target)
+        if (binderTasks.isNotEmpty()) {
+            lastRecentsSource = "binder"
+            return binderTasks
+        }
 
-        // Always also parse full `dumpsys activity recents` so tasks hidden by HyperOS Binder
-        // truncation (e.g., older open apps) are still included in exact MRU order.
+        // Fallback ONLY when Binder returned empty: strictly scoped `Visible recent tasks` parser
         val dumpsysOut = runShellCommand(arrayOf("dumpsys", "activity", "recents"))
+        val excluded = buildExcludedPackages()
         val dumpsysTasks = if (!dumpsysOut.isNullOrBlank()) {
-            RecentsParser.parse(dumpsysOut, target)
+            RecentsParser.parse(dumpsysOut, target, excluded)
+                .filter { isUserLaunchablePackage(it.packageName) }
         } else {
             emptyList()
         }
 
-        return when {
-            binderTasks.isNotEmpty() && dumpsysTasks.isNotEmpty() -> {
-                val merged = mergeEnrichingTasks(binderTasks, dumpsysTasks, target)
-                lastRecentsSource = if (merged.size > binderTasks.size) "binder+dumpsys" else "binder"
-                merged
-            }
-
-            binderTasks.isNotEmpty() -> {
-                lastRecentsSource = "binder"
-                binderTasks
-            }
-
-            dumpsysTasks.isNotEmpty() -> {
-                lastRecentsSource = "dumpsys"
-                dumpsysTasks
-            }
-
-            else -> {
-                lastRecentsSource = "empty"
-                emptyList()
-            }
-        }
+        lastRecentsSource = if (dumpsysTasks.isNotEmpty()) "dumpsys" else "empty"
+        return dumpsysTasks
     }
 
     override fun getTaskThumbnail(taskId: Int, maxWidth: Int, maxHeight: Int): ByteArray? {
@@ -675,30 +666,32 @@ class SwitcherUserService : ISwitcherService.Stub {
     // -------------------------------------------------------------------------
 
     private fun fetchRecentTasksViaBinder(maxCount: Int): List<RecentTaskInfo> {
-        val fetchLimit = (maxCount * 3).coerceAtLeast(100)
+        val fetchLimit = 64
 
         val atm = atmService
         val atmMethod = atmGetRecentTasksMethod
         if (atm != null && atmMethod != null) {
             val raw = invokeCachedGetRecentTasks(atm, atmMethod, fetchLimit)
-            val mapped = mapAndroidRecentTasks(raw, maxCount)
-            if (mapped.isNotEmpty()) return mapped
+            if (raw.isNotEmpty()) {
+                return mapAndroidRecentTasks(raw, maxCount)
+            }
         }
 
         val am = amService
         val amMethod = amGetRecentTasksMethod
         if (am != null && amMethod != null) {
             val raw = invokeCachedGetRecentTasks(am, amMethod, fetchLimit)
-            val mapped = mapAndroidRecentTasks(raw, maxCount)
-            if (mapped.isNotEmpty()) return mapped
+            if (raw.isNotEmpty()) {
+                return mapAndroidRecentTasks(raw, maxCount)
+            }
         }
 
         return emptyList()
     }
 
     private fun invokeCachedGetRecentTasks(service: Any, method: Method, maxNum: Int): List<*> {
-        // RECENT_WITH_EXCLUDED | RECENT_IGNORE_UNAVAILABLE (0x3) BEFORE filtering excluded pkgs
-        val flags = ActivityManager.RECENT_WITH_EXCLUDED or ActivityManager.RECENT_IGNORE_UNAVAILABLE
+        // RECENT_IGNORE_UNAVAILABLE (0x2) ONLY — never set RECENT_WITH_EXCLUDED (0x1)
+        val flags = ActivityManager.RECENT_IGNORE_UNAVAILABLE
         val userId = 0
 
         val result = try {
@@ -724,27 +717,51 @@ class SwitcherUserService : ISwitcherService.Stub {
     private fun mapAndroidRecentTasks(rawTasks: List<*>, maxCount: Int): List<RecentTaskInfo> {
         val out = ArrayList<RecentTaskInfo>(maxCount)
         val seenPackages = HashSet<String>(maxCount * 2)
+        val excluded = buildExcludedPackages()
 
         for (item in rawTasks) {
             if (out.size >= maxCount) break
             val task = item as? ActivityManager.RecentTaskInfo ?: continue
-            if (isHomeOrRecentsTask(task)) continue
 
+            // 1. Exclude flag check (FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS + reflective flags)
+            val baseIntent: Intent? = task.baseIntent
+            if (baseIntent != null) {
+                if ((baseIntent.flags and Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS) != 0) continue
+                if (baseIntent.categories?.contains(Intent.CATEGORY_HOME) == true) continue
+            }
+            if (isTaskExcludedReflective(task)) continue
+
+            // 2. Activity type check: allow ONLY UNDEFINED (0) or STANDARD (1)
+            if (!isAllowedStandardActivityType(task)) continue
+
+            // 3. Task validity check
             val taskId = extractTaskId(task)
-            val component: ComponentName? = extractBestComponent(task)
-            val pkg = component?.packageName
-                ?: task.baseIntent?.`package`
+            if (taskId < 0) continue
+            if (taskId == 0 && task.persistentId <= 0) continue
+
+            val canonicalCmp: ComponentName? = extractBestComponent(task)
+            val pkg = canonicalCmp?.packageName
+                ?: baseIntent?.`package`
                 ?: continue
 
-            if (pkg in RecentsParser.DEFAULT_EXCLUDED_PACKAGES) continue
+            if (pkg.isBlank() || !pkg.contains('.')) continue
+
+            // 4. Explicit system utility & dynamic default HOME blocklist
+            if (RecentsParser.isExcludedPackage(pkg, excluded)) continue
+
+            // 5. Real user-launchable app gate
+            if (!isUserLaunchablePackage(pkg)) continue
+
+            // Strict package deduplication (most-recent entry wins)
             if (!seenPackages.add(pkg)) continue
 
-            val cmpString = component?.flattenToShortString().orEmpty()
+            val chosenCmp = if (task.topActivity?.packageName == pkg) task.topActivity else canonicalCmp
+            val cmpString = chosenCmp?.flattenToShortString().orEmpty()
             val lastActive = extractLastActiveTime(task)
 
             out.add(
                 RecentTaskInfo(
-                    taskId = taskId,
+                    taskId = if (taskId > 0) taskId else task.persistentId,
                     packageName = pkg,
                     componentName = cmpString,
                     lastActiveTime = lastActive
@@ -754,43 +771,100 @@ class SwitcherUserService : ISwitcherService.Stub {
         return out
     }
 
-    private fun mergeEnrichingTasks(
-        primary: List<RecentTaskInfo>,
-        supplement: List<RecentTaskInfo>,
-        maxCount: Int
-    ): List<RecentTaskInfo> {
-        val merged = LinkedHashMap<String, RecentTaskInfo>(maxCount)
-        for (t in primary) {
-            if (merged.size >= maxCount) break
-            merged.putIfAbsent(t.packageName, t)
+    private fun buildExcludedPackages(): Set<String> {
+        val homePkg = resolveDefaultHomePackage()
+        return if (!homePkg.isNullOrBlank()) {
+            RecentsParser.DEFAULT_EXCLUDED_PACKAGES + homePkg
+        } else {
+            RecentsParser.DEFAULT_EXCLUDED_PACKAGES
         }
-        for (t in supplement) {
-            val existing = merged[t.packageName]
-            if (existing == null) {
-                if (merged.size < maxCount) {
-                    merged[t.packageName] = t
-                }
-            } else {
-                val id = if (existing.taskId > 0) existing.taskId else t.taskId
-                val cmp = if (existing.componentName.isNotBlank()) existing.componentName else t.componentName
-                val ts = maxOf(existing.lastActiveTime, t.lastActiveTime)
-                if (id != existing.taskId || cmp != existing.componentName || ts != existing.lastActiveTime) {
-                    merged[t.packageName] = existing.copy(taskId = id, componentName = cmp, lastActiveTime = ts)
-                }
-            }
-        }
-        return merged.values.toList()
     }
 
-    private fun isHomeOrRecentsTask(task: ActivityManager.RecentTaskInfo): Boolean {
-        return try {
-            val field = task.javaClass.getField("topActivityType")
-            val type = field.getInt(task)
-            // WindowConfiguration.ACTIVITY_TYPE_HOME = 2, ACTIVITY_TYPE_RECENTS = 3
-            type == 2 || type == 3
+    private fun resolveDefaultHomePackage(): String? {
+        val now = SystemClock.elapsedRealtime()
+        if (cachedHomeResolvedAtMs > 0L && (now - cachedHomeResolvedAtMs) < LAUNCHABLE_CACHE_TTL_MS) {
+            return cachedHomePackage
+        }
+        val pm = appContext?.packageManager ?: return null
+        val pkg = try {
+            val homeIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+            pm.resolveActivity(homeIntent, PackageManager.MATCH_DEFAULT_ONLY)?.activityInfo?.packageName
+        } catch (_: Throwable) {
+            null
+        }
+        cachedHomePackage = pkg
+        cachedHomeResolvedAtMs = now
+        return pkg
+    }
+
+    @Suppress("DEPRECATION")
+    private fun isUserLaunchablePackage(pkg: String): Boolean {
+        val pm = appContext?.packageManager ?: return true
+        val now = SystemClock.elapsedRealtime()
+        launchableCache[pkg]?.let { (launchable, cachedAt) ->
+            if ((now - cachedAt) < LAUNCHABLE_CACHE_TTL_MS) return launchable
+        }
+        val launchable = try {
+            if (pm.getLaunchIntentForPackage(pkg) != null) {
+                true
+            } else {
+                val query = Intent(Intent.ACTION_MAIN)
+                    .addCategory(Intent.CATEGORY_LAUNCHER)
+                    .setPackage(pkg)
+                pm.queryIntentActivities(query, 0).isNotEmpty()
+            }
         } catch (_: Throwable) {
             false
         }
+        if (launchableCache.size > 128) {
+            launchableCache.clear()
+        }
+        launchableCache[pkg] = launchable to now
+        return launchable
+    }
+
+    private fun isTaskExcludedReflective(task: ActivityManager.RecentTaskInfo): Boolean {
+        for (fieldName in arrayOf("isExcluded", "excludeFromRecents")) {
+            try {
+                val field = task.javaClass.getField(fieldName)
+                if (field.getBoolean(task)) return true
+            } catch (_: Throwable) {
+            }
+        }
+        for (methodName in arrayOf("isExcluded", "isExcludeFromRecents")) {
+            try {
+                val method = task.javaClass.getMethod(methodName)
+                if (method.invoke(task) == true) return true
+            } catch (_: Throwable) {
+            }
+        }
+        return false
+    }
+
+    private fun isAllowedStandardActivityType(task: ActivityManager.RecentTaskInfo): Boolean {
+        // Check configuration.windowConfiguration.getActivityType()
+        try {
+            val cfgField = task.javaClass.getField("configuration")
+            val cfg = cfgField.get(task)
+            if (cfg != null) {
+                val winCfgField = cfg.javaClass.getField("windowConfiguration")
+                val winCfg = winCfgField.get(cfg)
+                if (winCfg != null) {
+                    val getType = winCfg.javaClass.getMethod("getActivityType")
+                    val type = (getType.invoke(winCfg) as? Int) ?: 0
+                    if (type != 0 && type != 1) return false
+                }
+            }
+        } catch (_: Throwable) {
+        }
+        // Check topActivityType field (UNDEFINED = 0, STANDARD = 1, HOME = 2, RECENTS = 3, ASSISTANT = 4, DREAM = 5)
+        try {
+            val field = task.javaClass.getField("topActivityType")
+            val type = field.getInt(task)
+            if (type != 0 && type != 1) return false
+        } catch (_: Throwable) {
+        }
+        return true
     }
 
     @Suppress("DEPRECATION")
@@ -805,11 +879,11 @@ class SwitcherUserService : ISwitcherService.Stub {
     }
 
     private fun extractBestComponent(task: ActivityManager.RecentTaskInfo): ComponentName? {
-        return task.topActivity
-            ?: readComponentField(task, "realActivity")
+        return readComponentField(task, "realActivity")
             ?: task.baseActivity
             ?: task.origActivity
             ?: task.baseIntent?.component
+            ?: task.topActivity
     }
 
     private fun readComponentField(obj: Any, fieldName: String): ComponentName? {
@@ -1097,5 +1171,6 @@ class SwitcherUserService : ISwitcherService.Stub {
         private const val KEY_TRANSITION_ANIM = Settings.Global.TRANSITION_ANIMATION_SCALE
         private const val JPEG_QUALITY = 82
         private const val MAX_SNAPSHOT_BYTE_CACHE = 32
+        private const val LAUNCHABLE_CACHE_TTL_MS = 30_000L
     }
 }

@@ -178,7 +178,7 @@ class RecentsParserTest {
 
         val parsed = RecentsParser.parse(fullHyperOsDumpsys)
 
-        assertEquals(8, parsed.size)
+        assertEquals(6, parsed.size)
         assertEquals(
             listOf(
                 "com.google.android.apps.antigravity",
@@ -186,21 +186,151 @@ class RecentsParserTest {
                 "com.example.universalinstaller",
                 "io.github.sds100.keymapper",
                 "com.android.chrome",
-                "com.github.android",
-                "com.termux",
-                "com.google.android.apps.bard"
+                "com.github.android"
             ),
             parsed.map { it.packageName }
         )
 
-        // Verify enrichment from Recent #N onto earlier Visible recent task entries
+        // Verify strictly scoped to Visible recent tasks (never leaks Recent tasks: history)
         assertEquals(601, parsed[0].taskId)
-        assertEquals("com.google.android.apps.antigravity/.MainActivity", parsed[0].componentName)
-        assertEquals(1734829999000L, parsed[0].lastActiveTime)
+        assertEquals("", parsed[0].componentName)
+    }
 
-        assertEquals(608, parsed[6].taskId)
-        assertEquals("com.termux/.app.TermuxActivity", parsed[6].componentName)
-        assertEquals(609, parsed[7].taskId)
-        assertEquals("com.google.android.apps.bard/.shellapp.BardEntryPointActivity", parsed[7].componentName)
+    @Test
+    fun parsesOnlyVisibleRecentTasksWhenSectionExistsAndIgnoresGhostHistory() {
+        val dumpsys = """
+            ACTIVITY MANAGER RECENT TASKS (dumpsys activity recents)
+            mRecentsUid=10142
+            mRecentsComponent=ComponentInfo{com.miui.home/com.miui.home.recents.RecentsActivity}
+            Visible recent tasks (most recent first):
+              * RecentTaskInfo #0: id=901 userId=0 hasTask=true lastActiveTime=990000
+                baseIntent=Intent { act=android.intent.action.MAIN cat=[android.intent.category.LAUNCHER] flg=0x10200000 cmp=com.miui.gallery/.activity.HomePageActivity }
+                topActivity=ComponentInfo{com.miui.gallery/.activity.HomePageActivity}
+                realActivity=ComponentInfo{com.miui.gallery/.activity.HomePageActivity}
+              * RecentTaskInfo #1: id=902 userId=0 hasTask=true lastActiveTime=980000
+                baseIntent=Intent { act=android.intent.action.MAIN flg=0x10200000 cmp=com.google.android.apps.adm/.activities.MainActivity }
+                realActivity=ComponentInfo{com.google.android.apps.adm/.activities.MainActivity}
+              * RecentTaskInfo #2: id=903 userId=0 hasTask=true lastActiveTime=970000
+                baseIntent=Intent { act=android.intent.action.MAIN flg=0x10200000 cmp=com.mi.android.globalFileexplorer/.FileExplorerTabActivity }
+                realActivity=ComponentInfo{com.mi.android.globalFileexplorer/.FileExplorerTabActivity}
+              * RecentTaskInfo #3: id=904 userId=0 hasTask=true lastActiveTime=960000
+                baseIntent=Intent { act=android.intent.action.MAIN flg=0x10200000 cmp=com.google.android.googlequicksearchbox/.SearchActivity }
+                realActivity=ComponentInfo{com.google.android.googlequicksearchbox/.SearchActivity}
+
+            Recent tasks:
+              * Recent #0: Task{a1 #901 type=standard A=10111:com.miui.gallery U=0}
+                realActivity=ComponentInfo{com.miui.gallery/.activity.HomePageActivity}
+              * Recent #1: Task{a2 #880 type=standard A=10111:com.miui.gallery U=0}
+                realActivity=ComponentInfo{com.miui.gallery/.activity.ExternalPhotoPageActivity}
+              * Recent #2: Task{a3 #870 type=standard A=10199:com.miui.screenrecorder U=0}
+                realActivity=ComponentInfo{com.miui.screenrecorder/.activity.HomeActivity}
+              * Recent #3: Task{a4 #860 type=standard A=1000:com.android.admt U=0}
+                realActivity=ComponentInfo{com.android.admt/.MainActivity}
+              * Recent #4: Task{a5 #850 type=standard A=1001:com.android.imsservice U=0}
+                realActivity=ComponentInfo{com.android.imsservice/.ImsActivity}
+              * Recent #5: Task{a6 #840 type=standard A=10123:com.google.android.googlequicksearchbox U=0}
+                baseIntent=Intent { flg=0x10800000 cmp=com.google.android.googlequicksearchbox/.AssistantActivity }
+        """.trimIndent()
+
+        val parsed = RecentsParser.parse(dumpsys, maxCount = 20)
+        assertEquals(
+            listOf(
+                "com.miui.gallery",
+                "com.google.android.apps.adm",
+                "com.mi.android.globalFileexplorer",
+                "com.google.android.googlequicksearchbox"
+            ),
+            parsed.map { it.packageName }
+        )
+        assertEquals(listOf(901, 902, 903, 904), parsed.map { it.taskId })
+    }
+
+    @Test
+    fun rejectsExcludedFromRecentsFlagBit0x00800000AndNonStandardTypes() {
+        val dumpsys = """
+            ACTIVITY MANAGER RECENT TASKS (dumpsys activity recents)
+            Recent tasks:
+              * Recent #0: Task{a #101 type=standard}
+                baseIntent=Intent { act=android.intent.action.MAIN flg=0x00800000 cmp=com.example.excl1/.Main }
+                realActivity=com.example.excl1/.Main
+              * Recent #1: Task{b #102 type=standard}
+                baseIntent=Intent { act=android.intent.action.MAIN flg=0x10800000 cmp=com.example.excl2/.Main }
+                realActivity=com.example.excl2/.Main
+              * Recent #2: Task{c #103 type=standard}
+                baseIntent=Intent { act=android.intent.action.MAIN flg=0x80800000 cmp=com.example.excl3/.Main }
+                realActivity=com.example.excl3/.Main
+              * Recent #3: Task{d #104 type=standard isExcluded=true}
+                realActivity=com.example.excl4/.Main
+              * Recent #4: Task{e #105 type=standard}
+                baseIntent=Intent { act=android.intent.action.MAIN cat=[android.intent.category.HOME] flg=0x10200000 cmp=com.example.homeapp/.Home }
+              * Recent #5: Task{f #106 type=assistant}
+                realActivity=com.example.assistant/.Assist
+              * Recent #6: Task{g #107 type=recents}
+                realActivity=com.example.recents/.Recents
+              * Recent #7: Task{h #108 type=dream}
+                realActivity=com.example.dream/.Dream
+              * Recent #8: Task{i #109 type=home}
+                realActivity=com.example.home2/.Home
+              * Recent #9: Task{j #110 type=standard}
+                baseIntent=Intent { act=android.intent.action.MAIN flg=0x10200000 cmp=com.example.valid/.Main }
+                realActivity=com.example.valid/.Main
+        """.trimIndent()
+
+        val parsed = RecentsParser.parse(dumpsys, maxCount = 20)
+        assertEquals(listOf("com.example.valid"), parsed.map { it.packageName })
+        assertEquals(110, parsed[0].taskId)
+    }
+
+    @Test
+    fun extractsSingleCanonicalEntryPerRecentTaskInfoEvenWithMultipleActivitiesOnOneLine() {
+        val dumpsys = """
+            Visible recent tasks (most recent first):
+              * RecentTaskInfo #0: id=321 baseIntent=Intent { flg=0x10200000 cmp=com.miui.gallery/.activity.HomePageActivity } topActivity=ComponentInfo{com.google.android.gms/.auth.LoginActivity} realActivity=ComponentInfo{com.miui.gallery/.activity.HomePageActivity}
+              * RecentTaskInfo #1: id=322 baseIntent=Intent { flg=0x10200000 cmp=com.miui.gallery/.activity.PhotoPageActivity } topActivity=ComponentInfo{com.miui.gallery/.activity.PhotoPageActivity} realActivity=ComponentInfo{com.miui.gallery/.activity.PhotoPageActivity}
+              * RecentTaskInfo #2: id=323 baseIntent=Intent { flg=0x10200000 cmp=com.google.android.apps.docs/.app.NewMainProxyActivity } topActivity=ComponentInfo{com.google.android.apps.docs/.editor.DocActivity} realActivity=ComponentInfo{com.google.android.apps.docs/.app.NewMainProxyActivity}
+        """.trimIndent()
+
+        val parsed = RecentsParser.parse(dumpsys, maxCount = 20)
+        assertEquals(2, parsed.size)
+        assertEquals("com.miui.gallery", parsed[0].packageName)
+        assertEquals(321, parsed[0].taskId)
+        assertEquals("com.miui.gallery/.activity.HomePageActivity", parsed[0].componentName)
+        assertEquals("com.google.android.apps.docs", parsed[1].packageName)
+        assertEquals("com.google.android.apps.docs/.editor.DocActivity", parsed[1].componentName)
+    }
+
+    @Test
+    fun excludesLaunchersAndSystemUtilitiesButAllowsNonExcludedSecurityCenter() {
+        val dumpsys = """
+            Visible recent tasks (most recent first):
+              * RecentTaskInfo #0: id=10 realActivity=ComponentInfo{com.miui.home/.launcher.Launcher}
+              * RecentTaskInfo #1: id=11 realActivity=ComponentInfo{com.miui.screenrecorder/.HomeActivity}
+              * RecentTaskInfo #2: id=12 realActivity=ComponentInfo{com.android.launcher5/.Home}
+              * RecentTaskInfo #3: id=13 realActivity=ComponentInfo{com.google.android.permissioncontroller/.Main}
+              * RecentTaskInfo #4: id=14 realActivity=ComponentInfo{com.android.packageinstaller/.Install}
+              * RecentTaskInfo #5: id=15 flg=0x10200000 realActivity=ComponentInfo{com.miui.securitycenter/.Main}
+              * RecentTaskInfo #6: id=16 flg=0x10800000 realActivity=ComponentInfo{com.miui.securitycenter/.Hidden}
+              * RecentTaskInfo #7: id=17 flg=0x10200000 realActivity=ComponentInfo{com.snapswitch/.ui.MainActivity}
+        """.trimIndent()
+
+        val parsed = RecentsParser.parse(dumpsys, maxCount = 20)
+        assertEquals(listOf("com.miui.securitycenter"), parsed.map { it.packageName })
+        assertEquals(15, parsed[0].taskId)
+    }
+
+    @Test
+    fun returnsEmptyWhenVisibleSectionExistsWithNoValidUserTasks() {
+        val dumpsys = """
+            Visible recent tasks (most recent first):
+              * Visible recent task #0: Task{a #10 type=home A=10142:com.miui.home U=0}
+                pkg=com.miui.home
+
+            Recent tasks:
+              * Recent #0: Task{b #20 type=standard A=10199:com.miui.screenrecorder U=0}
+                realActivity=ComponentInfo{com.miui.screenrecorder/.activity.HomeActivity}
+        """.trimIndent()
+
+        val parsed = RecentsParser.parse(dumpsys, maxCount = 20)
+        assertTrue(parsed.isEmpty())
     }
 }

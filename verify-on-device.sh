@@ -4,7 +4,9 @@
 set -euo pipefail
 
 DEFAULT_APK="app/build/outputs/apk/release/app-release.apk"
-if [[ ! -f "$DEFAULT_APK" && -f "releases/SnapSwitch-v1.0.5-release.apk" ]]; then
+if [[ ! -f "$DEFAULT_APK" && -f "releases/SnapSwitch-v1.0.6-release.apk" ]]; then
+  DEFAULT_APK="releases/SnapSwitch-v1.0.6-release.apk"
+elif [[ ! -f "$DEFAULT_APK" && -f "releases/SnapSwitch-v1.0.5-release.apk" ]]; then
   DEFAULT_APK="releases/SnapSwitch-v1.0.5-release.apk"
 fi
 APK_PATH="${1:-$DEFAULT_APK}"
@@ -80,7 +82,9 @@ echo "--- Active services & daemon processes ---"
 run_shell dumpsys activity services "$PKG" | grep -E "ServiceRecord|app=ProcessRecord|isForeground" || true
 run_shell ps -A | grep -i snapswitch || true
 
-echo "=== 7. Runtime Diagnostic Hooks (Recents, Thumbnails, Pagination) ==="
+echo "=== 7. Runtime Diagnostic Hooks (1:1 Recents Comparison, Thumbnails, Pagination) ==="
+echo "--- HyperOS Visible recent tasks (dumpsys activity recents) ---"
+run_shell dumpsys activity recents | sed -n '/Visible recent tasks/,/^$/p' || true
 run_shell am broadcast -a com.snapswitch.ACTION_VERIFY_OVERLAY --es mode recents
 sleep 1
 run_shell am broadcast -a com.snapswitch.ACTION_VERIFY_OVERLAY --es mode preview

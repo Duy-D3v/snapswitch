@@ -28,8 +28,15 @@ class AppMetadataCache(context: Context, maxEntries: Int = 48) {
 
         val resolved = try {
             val appInfo = pm.getApplicationInfo(packageName, 0)
-            val label = pm.getApplicationLabel(appInfo)?.toString()?.takeIf { it.isNotBlank() }
-                ?: fallbackLabel(packageName)
+            val appLabel = pm.getApplicationLabel(appInfo)?.toString()?.trim().orEmpty()
+            val label = if (appLabel.isNotBlank() && appLabel != packageName) {
+                appLabel
+            } else {
+                pm.getLaunchIntentForPackage(packageName)
+                    ?.let { pm.resolveActivity(it, 0)?.loadLabel(pm)?.toString()?.trim() }
+                    ?.takeIf { it.isNotBlank() && it != packageName }
+                    ?: fallbackLabel(packageName)
+            }
             val icon = try {
                 pm.getApplicationIcon(appInfo)
             } catch (_: Throwable) {

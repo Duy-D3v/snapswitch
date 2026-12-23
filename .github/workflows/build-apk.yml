@@ -1,0 +1,92 @@
+name: Build SnapSwitch APK
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+
+      - name: Make gradlew executable
+        run: chmod +x gradlew
+
+      - name: Prepare release keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.SNAPSWITCH_KEYSTORE_BASE64 }}
+          KEY_ALIAS: ${{ secrets.SNAPSWITCH_KEY_ALIAS }}
+          STORE_PASS: ${{ secrets.SNAPSWITCH_STORE_PASS }}
+          KEY_PASS: ${{ secrets.SNAPSWITCH_KEY_PASS }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > snapswitch-release.jks
+          else
+            keytool -genkeypair -v \
+              -keystore snapswitch-release.jks \
+              -alias "${KEY_ALIAS:-snapswitch}" \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass "${STORE_PASS:-snapswitch_release_2026}" \
+              -keypass "${KEY_PASS:-snapswitch_release_2026}" \
+              -dname "CN=SnapSwitch, OU=CI, O=SnapSwitch, L=NA, S=NA, C=VN"
+          fi
+
+      - name: Run unit tests and build release APK
+        env:
+          SNAPSWITCH_STORE_PASS: ${{ secrets.SNAPSWITCH_STORE_PASS }}
+          SNAPSWITCH_KEY_ALIAS: ${{ secrets.SNAPSWITCH_KEY_ALIAS }}
+          SNAPSWITCH_KEY_PASS: ${{ secrets.SNAPSWITCH_KEY_PASS }}
+        run: |
+          env_args=()
+          [ -n "$SNAPSWITCH_STORE_PASS" ] && env_args+=("SNAPSWITCH_STORE_PASS=$SNAPSWITCH_STORE_PASS")
+          [ -n "$SNAPSWITCH_KEY_ALIAS" ] && env_args+=("SNAPSWITCH_KEY_ALIAS=$SNAPSWITCH_KEY_ALIAS")
+          [ -n "$SNAPSWITCH_KEY_PASS" ] && env_args+=("SNAPSWITCH_KEY_PASS=$SNAPSWITCH_KEY_PASS")
+          if [ ${#env_args[@]} -gt 0 ]; then
+            env "${env_args[@]}" ./gradlew --no-daemon test assembleRelease
+          else
+            unset SNAPSWITCH_STORE_PASS SNAPSWITCH_KEY_ALIAS SNAPSWITCH_KEY_PASS
+            ./gradlew --no-daemon test assembleRelease
+          fi
+
+      - name: Extract version and verify APK size
+        id: meta
+        run: |
+          VERSION=$(grep -E '^\s*versionName\s*=' app/build.gradle.kts | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          mkdir -p dist
+          OUT_APK="dist/SnapSwitch-v${VERSION}-release.apk"
+          cp app/build/outputs/apk/release/app-release.apk "$OUT_APK"
+          SIZE=$(stat -c%s "$OUT_APK")
+          echo "Built $OUT_APK ($SIZE bytes)"
+          if [ "$SIZE" -ge 2097152 ]; then
+            echo "ERROR: APK exceeds 2 MB limit ($SIZE bytes)"
+            exit 1
+          fi
+
+      - name: Upload release APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SnapSwitch-v${{ steps.meta.outputs.version }}-release-apk
+          path: dist/SnapSwitch-v*-release.apk
+          retention-days: 30
+
+      - name: Upload test reports on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-reports
+          path: app/build/reports/tests/
+          retention-days: 14
