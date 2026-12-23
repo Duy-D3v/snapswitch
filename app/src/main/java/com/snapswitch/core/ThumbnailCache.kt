@@ -12,11 +12,13 @@ import android.graphics.Rect
 import android.graphics.RenderNode
 import android.graphics.drawable.Drawable
 import android.hardware.HardwareBuffer
+import android.media.Image
 import android.media.ImageReader
 import android.os.SystemClock
 import android.util.LruCache
 import java.io.File
 import java.io.FileOutputStream
+import java.nio.ByteBuffer
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -277,6 +279,95 @@ class ThumbnailCache(val maxEntries: Int = MAX_ENTRIES) {
         private const val DEFAULT_TINT_TOP = 0xFF232834.toInt()
         private const val DEFAULT_TINT_BOTTOM = 0xFF151820.toInt()
 
+        // Guarded by gpuLock so concurrent snapshot workers share one GPU renderer & ImageReader.
+        private val gpuLock = Any()
+        private var gpuRenderer: HardwareRenderer? = null
+        private var gpuReader: ImageReader? = null
+        private var gpuRenderNode: RenderNode? = null
+        private var gpuWidth: Int = 0
+        private var gpuHeight: Int = 0
+        private var gpuScratchArgb: Bitmap? = null
+
+        /**
+         * Computes aspect-preserving target dimensions clamped within [maxWidth] x [maxHeight]
+         * without upscaling smaller sources. Zero/negative inputs are clamped safely to >= 1.
+         */
+        fun computeTargetDimensions(
+            srcWidth: Int,
+            srcHeight: Int,
+            maxWidth: Int = MAX_WIDTH,
+            maxHeight: Int = MAX_HEIGHT
+        ): Pair<Int, Int> {
+            val safeSrcW = srcWidth.coerceAtLeast(1)
+            val safeSrcH = srcHeight.coerceAtLeast(1)
+            val safeMaxW = maxWidth.coerceAtLeast(1)
+            val safeMaxH = maxHeight.coerceAtLeast(1)
+            val scale = min(
+                min(safeMaxW.toFloat() / safeSrcW.toFloat(), safeMaxH.toFloat() / safeSrcH.toFloat()),
+                1.0f
+            )
+            val dstW = (safeSrcW * scale).roundToInt().coerceIn(1, safeMaxW)
+            val dstH = (safeSrcH * scale).roundToInt().coerceIn(1, safeMaxH)
+            return dstW to dstH
+        }
+
+        /**
+         * Releases the lazily-allocated shared GPU downscaler resources.
+         * Thread-safe and idempotent.
+         */
+        fun releaseGpuResources() {
+            synchronized(gpuLock) {
+                releaseGpuResourcesLocked()
+            }
+        }
+
+        private fun releaseGpuResourcesLocked() {
+            try {
+                gpuRenderNode?.discardDisplayList()
+            } catch (_: Throwable) {
+            }
+            try {
+                gpuRenderer?.setSurface(null)
+            } catch (_: Throwable) {
+            }
+            try {
+                gpuRenderer?.destroy()
+            } catch (_: Throwable) {
+            }
+            try {
+                gpuReader?.close()
+            } catch (_: Throwable) {
+            }
+            gpuRenderer = null
+            gpuReader = null
+            gpuRenderNode = null
+            gpuWidth = 0
+            gpuHeight = 0
+            recycleScratchLocked()
+        }
+
+        private fun recycleScratchLocked() {
+            val scratch = gpuScratchArgb
+            gpuScratchArgb = null
+            if (scratch != null && !scratch.isRecycled) {
+                try {
+                    scratch.recycle()
+                } catch (_: Throwable) {
+                }
+            }
+        }
+
+        private fun ensureScratchArgbLocked(width: Int, height: Int): Bitmap {
+            val existing = gpuScratchArgb
+            if (existing != null && !existing.isRecycled && existing.width == width && existing.height == height) {
+                return existing
+            }
+            recycleScratchLocked()
+            return Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).also {
+                gpuScratchArgb = it
+            }
+        }
+
         fun decodeCompressedBytes(bytes: ByteArray): Bitmap? {
             if (bytes.isEmpty()) return null
             return try {
@@ -290,8 +381,10 @@ class ThumbnailCache(val maxEntries: Int = MAX_ENTRIES) {
         }
 
         /**
-         * Safely extracts a downscaled RGB_565 thumbnail from a ScreenshotResult's HardwareBuffer,
-         * immediately closing the HardwareBuffer and recycling all intermediate bitmaps.
+         * Safely extracts a downscaled RGB_565 thumbnail from a ScreenshotResult's HardwareBuffer.
+         * Prefers a shared, lazily-allocated GPU HardwareRenderer + ImageReader path to avoid
+         * full-screen CPU copies and per-card EGL churn, falling back to CPU copy only when GPU
+         * readback is unavailable. Always closes the HardwareBuffer and recycles intermediates.
          */
         fun decodeAndDownscale(
             hardwareBuffer: HardwareBuffer,
@@ -307,13 +400,16 @@ class ThumbnailCache(val maxEntries: Int = MAX_ENTRIES) {
                     ?: (if (colorSpace != null) Bitmap.wrapHardwareBuffer(hardwareBuffer, null) else null)
                     ?: Bitmap.wrapHardwareBuffer(hardwareBuffer, ColorSpace.get(ColorSpace.Named.SRGB))
                     ?: return null
+                // Primary path: downscale directly on GPU via reusable HardwareRenderer + ImageReader
+                renderHardwareBitmapToRgb565(hwBitmap, MAX_WIDTH, MAX_HEIGHT)?.let { return it }
+                // Fallback path (e.g. Robolectric or unsupported driver): CPU copy + downscale
                 swBitmap = hwBitmap.copy(Bitmap.Config.RGB_565, false)
                     ?: hwBitmap.copy(Bitmap.Config.ARGB_8888, false)
-                if (swBitmap != null) {
-                    return downscaleToRgb565(swBitmap, MAX_WIDTH, MAX_HEIGHT)
+                return if (swBitmap != null) {
+                    downscaleToRgb565(swBitmap, MAX_WIDTH, MAX_HEIGHT)
+                } else {
+                    null
                 }
-                // Fallback for GPU-only UBWC TaskSnapshot buffers (Qualcomm Adreno / HyperOS)
-                return renderHardwareBitmapToRgb565(hwBitmap, MAX_WIDTH, MAX_HEIGHT)
             } catch (_: Throwable) {
                 return null
             } finally {
@@ -337,73 +433,135 @@ class ThumbnailCache(val maxEntries: Int = MAX_ENTRIES) {
         ): Bitmap? {
             val srcW = hwBitmap.width.coerceAtLeast(1)
             val srcH = hwBitmap.height.coerceAtLeast(1)
-            val scale = min(
-                min(maxWidth.toFloat() / srcW.toFloat(), maxHeight.toFloat() / srcH.toFloat()),
-                1.0f
-            )
-            val dstW = (srcW * scale).roundToInt().coerceAtLeast(1)
-            val dstH = (srcH * scale).roundToInt().coerceAtLeast(1)
+            val (dstW, dstH) = computeTargetDimensions(srcW, srcH, maxWidth, maxHeight)
 
-            var reader: ImageReader? = null
-            var renderer: HardwareRenderer? = null
-            var image: android.media.Image? = null
-            var tempBmp: Bitmap? = null
-            return try {
-                reader = ImageReader.newInstance(
-                    dstW,
-                    dstH,
-                    PixelFormat.RGBA_8888,
-                    1,
-                    HardwareBuffer.USAGE_GPU_COLOR_OUTPUT or HardwareBuffer.USAGE_CPU_READ_OFTEN
-                )
-                renderer = HardwareRenderer().apply {
-                    setSurface(reader.surface)
-                }
-                val node = RenderNode("SnapSwitchThumbReadback").apply {
-                    setPosition(0, 0, dstW, dstH)
-                    val canvas = beginRecording(dstW, dstH)
-                    canvas.drawBitmap(
-                        hwBitmap,
-                        Rect(0, 0, srcW, srcH),
-                        Rect(0, 0, dstW, dstH),
-                        Paint(Paint.FILTER_BITMAP_FLAG)
-                    )
-                    endRecording()
-                }
-                renderer.setContentRoot(node)
-                renderer.createRenderRequest()
-                    .setWaitForPresent(true)
-                    .syncAndDraw()
+            return synchronized(gpuLock) {
+                var image: Image? = null
+                var node: RenderNode? = null
+                try {
+                    var renderer = gpuRenderer
+                    var renderNode = gpuRenderNode
+                    if (renderer == null || renderNode == null) {
+                        releaseGpuResourcesLocked()
+                        val newNode = RenderNode("SnapSwitchThumbReadback")
+                        val newRenderer = HardwareRenderer()
+                        gpuRenderNode = newNode
+                        gpuRenderer = newRenderer
+                        newRenderer.setContentRoot(newNode)
+                        renderNode = newNode
+                        renderer = newRenderer
+                    }
 
-                image = reader.acquireLatestImage() ?: return null
-                val plane = image.planes.firstOrNull() ?: return null
-                val rowStride = plane.rowStride
-                val pixelStride = plane.pixelStride.coerceAtLeast(4)
-                val paddedW = (rowStride / pixelStride).coerceAtLeast(dstW)
-                tempBmp = Bitmap.createBitmap(paddedW, dstH, Bitmap.Config.ARGB_8888)
-                plane.buffer.rewind()
-                tempBmp.copyPixelsFromBuffer(plane.buffer)
-                val output = Bitmap.createBitmap(dstW, dstH, Bitmap.Config.RGB_565)
-                val canvas = Canvas(output)
-                canvas.drawBitmap(tempBmp, Rect(0, 0, dstW, dstH), Rect(0, 0, dstW, dstH), THUMB_PAINT)
-                output
-            } catch (_: Throwable) {
-                null
-            } finally {
-                if (tempBmp != null && !tempBmp.isRecycled) tempBmp.recycle()
-                try {
-                    image?.close()
+                    var reader = gpuReader
+                    if (reader == null || gpuWidth != dstW || gpuHeight != dstH) {
+                        try {
+                            reader?.close()
+                        } catch (_: Throwable) {
+                        }
+                        recycleScratchLocked()
+                        val newReader = ImageReader.newInstance(
+                            dstW,
+                            dstH,
+                            PixelFormat.RGBA_8888,
+                            2,
+                            HardwareBuffer.USAGE_GPU_COLOR_OUTPUT or HardwareBuffer.USAGE_CPU_READ_OFTEN
+                        )
+                        gpuReader = newReader
+                        gpuWidth = dstW
+                        gpuHeight = dstH
+                        renderer.setSurface(newReader.surface)
+                        reader = newReader
+                    }
+
+                    node = renderNode
+                    renderNode.setPosition(0, 0, dstW, dstH)
+                    val canvas = renderNode.beginRecording(dstW, dstH)
+                    try {
+                        canvas.drawBitmap(
+                            hwBitmap,
+                            Rect(0, 0, srcW, srcH),
+                            Rect(0, 0, dstW, dstH),
+                            THUMB_PAINT
+                        )
+                    } finally {
+                        renderNode.endRecording()
+                    }
+
+                    renderer.createRenderRequest()
+                        .setWaitForPresent(true)
+                        .syncAndDraw()
+
+                    image = reader.acquireLatestImage()
+                    if (image == null) {
+                        null
+                    } else {
+                        convertImageToRgb565Locked(image, dstW, dstH)
+                    }
                 } catch (_: Throwable) {
-                }
-                try {
-                    renderer?.destroy()
-                } catch (_: Throwable) {
-                }
-                try {
-                    reader?.close()
-                } catch (_: Throwable) {
+                    releaseGpuResourcesLocked()
+                    null
+                } finally {
+                    try {
+                        node?.discardDisplayList()
+                    } catch (_: Throwable) {
+                    }
+                    try {
+                        image?.close()
+                    } catch (_: Throwable) {
+                    }
                 }
             }
+        }
+
+        private fun convertImageToRgb565Locked(
+            image: Image,
+            dstW: Int,
+            dstH: Int
+        ): Bitmap? {
+            val plane = image.planes.firstOrNull() ?: return null
+            val rowStride = plane.rowStride
+            val pixelStride = plane.pixelStride
+            if (pixelStride != 4) return null
+            val buffer = plane.buffer
+            buffer.rewind()
+            val rowBytes = dstW * 4
+            if (rowStride < rowBytes) return null
+            val paddedW = (rowStride / pixelStride).coerceAtLeast(dstW)
+            val bytesNeeded = paddedW * dstH * 4
+            val hasExactRowAlignment = rowStride % 4 == 0
+
+            val scratch: Bitmap
+            if (hasExactRowAlignment && buffer.remaining() >= bytesNeeded) {
+                scratch = ensureScratchArgbLocked(paddedW, dstH)
+                scratch.copyPixelsFromBuffer(buffer)
+            } else {
+                // Handle drivers that omit trailing row-stride padding on the final row
+                // or report unaligned row strides.
+                if (buffer.remaining() < (dstH - 1) * rowStride + rowBytes) {
+                    return null
+                }
+                val packed = ByteArray(rowBytes * dstH)
+                for (y in 0 until dstH) {
+                    buffer.position(y * rowStride)
+                    buffer.get(packed, y * rowBytes, rowBytes)
+                }
+                scratch = ensureScratchArgbLocked(dstW, dstH)
+                scratch.copyPixelsFromBuffer(ByteBuffer.wrap(packed))
+            }
+
+            val output = Bitmap.createBitmap(dstW, dstH, Bitmap.Config.RGB_565)
+            val canvas = Canvas(output)
+            if (scratch.width == dstW) {
+                canvas.drawBitmap(scratch, 0f, 0f, THUMB_PAINT)
+            } else {
+                canvas.drawBitmap(
+                    scratch,
+                    Rect(0, 0, dstW, dstH),
+                    Rect(0, 0, dstW, dstH),
+                    THUMB_PAINT
+                )
+            }
+            return output
         }
 
         fun downscaleToRgb565(
@@ -413,12 +571,7 @@ class ThumbnailCache(val maxEntries: Int = MAX_ENTRIES) {
         ): Bitmap {
             val srcW = source.width.coerceAtLeast(1)
             val srcH = source.height.coerceAtLeast(1)
-            val scale = min(
-                min(maxWidth.toFloat() / srcW.toFloat(), maxHeight.toFloat() / srcH.toFloat()),
-                1.0f
-            )
-            val dstW = (srcW * scale).roundToInt().coerceAtLeast(1)
-            val dstH = (srcH * scale).roundToInt().coerceAtLeast(1)
+            val (dstW, dstH) = computeTargetDimensions(srcW, srcH, maxWidth, maxHeight)
 
             val output = Bitmap.createBitmap(dstW, dstH, Bitmap.Config.RGB_565)
             val canvas = Canvas(output)

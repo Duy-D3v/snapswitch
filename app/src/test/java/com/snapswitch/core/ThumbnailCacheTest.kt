@@ -120,4 +120,38 @@ class ThumbnailCacheTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun computeTargetDimensionsClampsAllAspectRatiosAndEdgeInputs() {
+        // Landscape larger than max
+        assertEquals(480 to 270, ThumbnailCache.computeTargetDimensions(1920, 1080, 480, 300))
+        // Default max bounds match MAX_WIDTH x MAX_HEIGHT
+        assertEquals(
+            ThumbnailCache.MAX_WIDTH to 270,
+            ThumbnailCache.computeTargetDimensions(1920, 1080)
+        )
+        // Portrait larger than max
+        assertEquals(169 to 300, ThumbnailCache.computeTargetDimensions(1080, 1920, 480, 300))
+        // Smaller than max (never upscales)
+        assertEquals(200 to 120, ThumbnailCache.computeTargetDimensions(200, 120, 480, 300))
+        // Exact max dimensions
+        assertEquals(480 to 300, ThumbnailCache.computeTargetDimensions(480, 300, 480, 300))
+        // Square larger than max
+        assertEquals(300 to 300, ThumbnailCache.computeTargetDimensions(1000, 1000, 480, 300))
+        // Square smaller than max
+        assertEquals(200 to 200, ThumbnailCache.computeTargetDimensions(200, 200, 480, 300))
+        // Zero and negative source dimensions
+        assertEquals(1 to 1, ThumbnailCache.computeTargetDimensions(0, 0, 480, 300))
+        assertEquals(1 to 1, ThumbnailCache.computeTargetDimensions(-50, -100, 480, 300))
+        assertEquals(1 to 300, ThumbnailCache.computeTargetDimensions(0, 1000, 480, 300))
+        // Zero and negative max bounds
+        assertEquals(1 to 1, ThumbnailCache.computeTargetDimensions(1920, 1080, 0, 300))
+        assertEquals(1 to 1, ThumbnailCache.computeTargetDimensions(1920, 1080, -10, -20))
+    }
+
+    @Test
+    fun releaseGpuResourcesIsIdempotent() {
+        ThumbnailCache.releaseGpuResources()
+        ThumbnailCache.releaseGpuResources()
+    }
 }
