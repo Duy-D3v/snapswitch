@@ -24,6 +24,14 @@ jobs:
           java-version: '17'
           cache: gradle
 
+      - name: Cache Robolectric Maven artifacts
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository
+          key: ${{ runner.os }}-robolectric-m2-${{ hashFiles('app/build.gradle.kts') }}
+          restore-keys: |
+            ${{ runner.os }}-robolectric-m2-
+
       - name: Make gradlew executable
         run: chmod +x gradlew
 
@@ -56,11 +64,18 @@ jobs:
           [ -n "$SNAPSWITCH_STORE_PASS" ] && env_args+=("SNAPSWITCH_STORE_PASS=$SNAPSWITCH_STORE_PASS")
           [ -n "$SNAPSWITCH_KEY_ALIAS" ] && env_args+=("SNAPSWITCH_KEY_ALIAS=$SNAPSWITCH_KEY_ALIAS")
           [ -n "$SNAPSWITCH_KEY_PASS" ] && env_args+=("SNAPSWITCH_KEY_PASS=$SNAPSWITCH_KEY_PASS")
-          if [ ${#env_args[@]} -gt 0 ]; then
-            env "${env_args[@]}" ./gradlew --no-daemon test assembleRelease
-          else
-            unset SNAPSWITCH_STORE_PASS SNAPSWITCH_KEY_ALIAS SNAPSWITCH_KEY_PASS
-            ./gradlew --no-daemon test assembleRelease
+          run_gradle() {
+            if [ ${#env_args[@]} -gt 0 ]; then
+              env "${env_args[@]}" ./gradlew --no-daemon test assembleRelease
+            else
+              unset SNAPSWITCH_STORE_PASS SNAPSWITCH_KEY_ALIAS SNAPSWITCH_KEY_PASS
+              ./gradlew --no-daemon test assembleRelease
+            fi
+          }
+          if ! run_gradle; then
+            echo "First attempt failed (possibly transient Maven/Robolectric download); retrying once..."
+            sleep 5
+            run_gradle
           fi
 
       - name: Extract version and verify APK size
