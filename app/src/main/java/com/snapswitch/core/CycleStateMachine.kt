@@ -18,6 +18,7 @@ class CycleStateMachine(
         data class OpenHud(val initialIndex: Int) : Action
         data class UpdateSelection(val selectedIndex: Int) : Action
         data class CommitSelection(val selectedIndex: Int) : Action
+        data class CloseSelected(val selectedIndex: Int) : Action
         data object CancelHud : Action
     }
 
@@ -103,6 +104,7 @@ class CycleStateMachine(
                 KEYCODE_DPAD_LEFT -> handleArrowKey(action, forward = false)
                 KEYCODE_DPAD_DOWN -> handleVerticalArrowKey(action, down = true)
                 KEYCODE_DPAD_UP -> handleVerticalArrowKey(action, down = false)
+                KEYCODE_FORWARD_DEL -> handleDeleteKey(action)
                 KEYCODE_ESCAPE -> handleEscapeKey(action)
                 else -> KeyResult(consumed = false, action = Action.None)
             }
@@ -264,6 +266,21 @@ class CycleStateMachine(
         }
     }
 
+    private fun handleDeleteKey(action: Int): KeyResult {
+        return when (action) {
+            ACTION_DOWN -> {
+                if (selectedIndex in 0 until itemCount) {
+                    KeyResult(consumed = true, action = Action.CloseSelected(selectedIndex))
+                } else {
+                    KeyResult(consumed = true, action = Action.None)
+                }
+            }
+
+            ACTION_UP -> KeyResult(consumed = true, action = Action.None)
+            else -> KeyResult(consumed = false, action = Action.None)
+        }
+    }
+
     private fun handleEscapeKey(action: Int): KeyResult {
         return when (action) {
             ACTION_DOWN -> {
@@ -366,5 +383,6 @@ class CycleStateMachine(
         const val KEYCODE_TAB = 61
         const val KEYCODE_GRAVE = 68
         const val KEYCODE_ESCAPE = 111
+        const val KEYCODE_FORWARD_DEL = 112
     }
 }

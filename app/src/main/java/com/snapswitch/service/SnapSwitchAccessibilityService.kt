@@ -29,7 +29,11 @@ import com.snapswitch.shizuku.ShizukuBridge
 import rikka.shizuku.Shizuku
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
@@ -62,27 +66,25 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
         }
     }
 
-    // Isolated thread for recents list warmups & refreshes (never blocks switching)
-    private val recentsExecutor = Executors.newSingleThreadExecutor { r ->
-        Thread(r, "SnapSwitch-Recents").apply {
-            isDaemon = true
-            priority = Thread.NORM_PRIORITY
-        }
-    }
+    // Idle-timeout single-thread executors: release threads after 30s idle to save RAM/battery
+    private val recentsExecutor = newIdleSingleThreadExecutor("SnapSwitch-Recents", Thread.NORM_PRIORITY)
+    private val snapshotExecutor = newIdleSingleThreadExecutor("SnapSwitch-Snap", Thread.NORM_PRIORITY - 1)
+    private val screenshotExecutor = newIdleSingleThreadExecutor("SnapSwitch-Thumb", Thread.MIN_PRIORITY)
 
-    // Dedicated thread for Tier-1 Shizuku TaskSnapshot IPC & JPEG decoding
-    private val snapshotExecutor = Executors.newSingleThreadExecutor { r ->
-        Thread(r, "SnapSwitch-Snap").apply {
-            isDaemon = true
-            priority = Thread.NORM_PRIORITY - 1
-        }
-    }
-
-    // Low-priority thread for Tier-2 AccessibilityService screenshot decoding & RGB_565 downscaling
-    private val screenshotExecutor = Executors.newSingleThreadExecutor { r ->
-        Thread(r, "SnapSwitch-Thumb").apply {
-            isDaemon = true
-            priority = Thread.MIN_PRIORITY
+    private fun newIdleSingleThreadExecutor(name: String, threadPriority: Int): ExecutorService {
+        return ThreadPoolExecutor(
+            0,
+            1,
+            30L,
+            TimeUnit.SECONDS,
+            LinkedBlockingQueue()
+        ) { r ->
+            Thread(r, name).apply {
+                isDaemon = true
+                priority = threadPriority
+            }
+        }.apply {
+            allowCoreThreadTimeOut(true)
         }
     }
 
@@ -110,6 +112,20 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
 
     @Volatile
     private var cachedHomeResolvedAtMs: Long = 0L
+
+    private var pendingHudRevealSessionId: Long = -1L
+
+    private val revealHudRunnable = Runnable {
+        val sid = pendingHudRevealSessionId
+        pendingHudRevealSessionId = -1L
+        if (sid > 0L &&
+            stateMachine.isHudVisible &&
+            hudSessionId.get() == sid &&
+            !hudController.isVisible()
+        ) {
+            showHudNow(activeTasks, stateMachine.selectedIndex)
+        }
+    }
 
     @Volatile
     var hasKeyFilterCapability: Boolean = false
@@ -198,6 +214,7 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
                 Intent.ACTION_SCREEN_OFF -> {
                     stateMachine.resetAll()
                     cancelPendingCaptures()
+                    cancelPendingHudReveal()
                     hudSessionId.incrementAndGet()
                     hudController.hide()
                     if (prefs.zeroAnimSwitch) {
@@ -425,30 +442,47 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
 
             is CycleStateMachine.Action.OpenHud -> {
                 cancelPendingCaptures()
+                cancelPendingHudReveal()
                 val sessionId = hudSessionId.incrementAndGet()
-                // Pre-zero animation scales via oneway Binder IPC while HUD is open (0ms cost on Alt release)
+                // Pre-zero animation scales via oneway Binder IPC immediately (0ms cost on Alt release)
                 if (prefs.zeroAnimSwitch) {
                     switchExecutor.execute { ShizukuBridge.prepareZeroAnim(8000) }
                 }
-                hudController.show(activeTasks, act.initialIndex, prefs.thumbnailsEnabled)
-                stateMachine.setColumnsPerRow(hudController.getColumnsPerRow())
+                // Quick-tap Alt+Tab: delay HUD reveal by 65ms so rapid toggles switch with zero flash/blur
+                pendingHudRevealSessionId = sessionId
+                mainHandler.postDelayed(revealHudRunnable, HUD_REVEAL_DELAY_MS)
                 refreshOpenHudAsync(sessionId)
                 if (prefs.thumbnailsEnabled) {
                     fetchSnapshotsForTasksAsync(
                         tasks = activeTasks,
                         sessionId = sessionId,
                         priorityIndex = act.initialIndex.coerceAtLeast(0),
-                        requireVisibleHud = true,
+                        requireVisibleHud = false,
                         logHitRate = false
                     )
                 }
             }
 
             is CycleStateMachine.Action.UpdateSelection -> {
-                hudController.updateSelection(act.selectedIndex)
+                if (pendingHudRevealSessionId != -1L && !hudController.isVisible()) {
+                    // User tapped Tab/arrow again inside 65ms -> reveal HUD immediately
+                    cancelPendingHudReveal()
+                    showHudNow(activeTasks, act.selectedIndex)
+                } else {
+                    hudController.updateSelection(act.selectedIndex)
+                }
+            }
+
+            is CycleStateMachine.Action.CloseSelected -> {
+                if (!hudController.isVisible() && stateMachine.isHudVisible) {
+                    cancelPendingHudReveal()
+                    showHudNow(activeTasks, act.selectedIndex)
+                }
+                handleCardClose(act.selectedIndex)
             }
 
             is CycleStateMachine.Action.CommitSelection -> {
+                cancelPendingHudReveal()
                 hudSessionId.incrementAndGet()
                 val task = activeTasks.getOrNull(act.selectedIndex)
                 if (task != null) {
@@ -459,6 +493,7 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
             }
 
             CycleStateMachine.Action.CancelHud -> {
+                cancelPendingHudReveal()
                 hudSessionId.incrementAndGet()
                 hudController.hide()
                 if (prefs.zeroAnimSwitch) {
@@ -470,8 +505,19 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
         return result.consumed
     }
 
+    private fun showHudNow(tasks: List<RecentTaskInfo>, selectedIndex: Int) {
+        hudController.show(tasks, selectedIndex, prefs.thumbnailsEnabled)
+        stateMachine.setColumnsPerRow(hudController.getColumnsPerRow())
+    }
+
+    private fun cancelPendingHudReveal() {
+        pendingHudRevealSessionId = -1L
+        mainHandler.removeCallbacks(revealHudRunnable)
+    }
+
     override fun onInterrupt() {
         stateMachine.resetAll()
+        cancelPendingHudReveal()
         hudSessionId.incrementAndGet()
         if (::hudController.isInitialized) {
             hudController.hide()
@@ -485,6 +531,7 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
         try {
             stateMachine.resetAll()
             cancelPendingCaptures()
+            cancelPendingHudReveal()
             hudSessionId.incrementAndGet()
             if (::hudController.isInitialized) {
                 hudController.hide()
@@ -536,6 +583,7 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
             receiverRegistered = false
         }
         cancelPendingCaptures()
+        cancelPendingHudReveal()
         mainHandler.removeCallbacksAndMessages(null)
         if (::prefs.isInitialized) {
             prefs.unregisterListener()
@@ -761,29 +809,46 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
 
     private fun refreshOpenHudAsync(sessionId: Long) {
         recentsExecutor.execute {
-            val fresh = fetchRecentsBlocking(prefs.maxApps)
-            warmRecentsCache = fresh
-            thumbnailCache.retainPackages(fresh.mapTo(HashSet(fresh.size * 2)) { it.packageName })
-            updatePerfTelemetry(switchMs = null, mode = null, recentsCount = fresh.size)
-            mainHandler.post {
-                if (!hudController.isVisible() || hudSessionId.get() != sessionId) return@post
-                if (fresh != activeTasks) {
+            try {
+                val fresh = fetchRecentsBlocking(prefs.maxApps)
+                warmRecentsCache = fresh
+                thumbnailCache.retainPackages(fresh.mapTo(HashSet(fresh.size * 2)) { it.packageName })
+                updatePerfTelemetry(switchMs = null, mode = null, recentsCount = fresh.size)
+                mainHandler.post {
+                    if (hudSessionId.get() != sessionId) return@post
+                    if (!hudController.isVisible() && !stateMachine.isHudVisible) return@post
+                    if (hasSameTaskOrder(fresh, activeTasks)) {
+                        // Ignore timestamp-only drift so open HUD never flickers/re-lays out
+                        activeTasks = fresh
+                        return@post
+                    }
                     activeTasks = fresh
                     stateMachine.updateItemCount(fresh.size)
-                    hudController.show(fresh, stateMachine.selectedIndex, prefs.thumbnailsEnabled)
-                    stateMachine.setColumnsPerRow(hudController.getColumnsPerRow())
+                    if (hudController.isVisible()) {
+                        showHudNow(fresh, stateMachine.selectedIndex)
+                    }
                     if (prefs.thumbnailsEnabled && fresh.isNotEmpty()) {
                         fetchSnapshotsForTasksAsync(
                             tasks = fresh,
                             sessionId = sessionId,
                             priorityIndex = stateMachine.selectedIndex.coerceAtLeast(0),
-                            requireVisibleHud = true,
+                            requireVisibleHud = false,
                             logHitRate = false
                         )
                     }
                 }
+            } catch (t: Throwable) {
+                Log.e(VERIFY_TAG, "refreshOpenHudAsync guard caught: ${t.message}", t)
             }
         }
+    }
+
+    private fun hasSameTaskOrder(a: List<RecentTaskInfo>, b: List<RecentTaskInfo>): Boolean {
+        if (a.size != b.size) return false
+        for (i in a.indices) {
+            if (a[i].packageName != b[i].packageName || a[i].taskId != b[i].taskId) return false
+        }
+        return true
     }
 
     private fun fetchRecentsBlocking(maxCount: Int): List<RecentTaskInfo> {
@@ -933,12 +998,11 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
             try {
                 val t0 = SystemClock.elapsedRealtime()
                 val ordered = buildPriorityOrder(tasks, priorityIndex)
-                var fetched = 0
-                for (task in ordered) {
-                    if (!prefs.thumbnailsEnabled) break
-                    if (requireVisibleHud && hudSessionId.get() != sessionId) break
 
-                    // Fast path: load persisted preview from disk cache so cards appear immediately
+                // Pass 1: preload persisted disk previews together (< 5ms) before Binder snapshot IPC
+                for (task in ordered) {
+                    if (!prefs.thumbnailsEnabled) return@execute
+                    if (hudSessionId.get() != sessionId && requireVisibleHud) return@execute
                     if (thumbnailCache.get(task.taskId, task.packageName) == null) {
                         val diskBmp = thumbnailCache.loadFromDiskIfPresent(task.taskId, task.packageName)
                         if (diskBmp != null) {
@@ -953,19 +1017,21 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
                             }
                         }
                     }
+                }
 
+                // Pass 2: fetch fresh system TaskSnapshot without duplicate reflection IPC
+                var fetched = 0
+                for (task in ordered) {
+                    if (!prefs.thumbnailsEnabled) break
+                    if (requireVisibleHud && hudSessionId.get() != sessionId) break
                     if (task.taskId <= 0) continue
                     // System TaskSnapshot always wins over Tier-2 screenshots & disk cache
                     if (thumbnailCache.isFreshSnapshot(task.packageName, SNAPSHOT_FRESHNESS_MS)) continue
 
-                    // Tier-1A: zero-copy HardwareBuffer IPC + GPU HardwareRenderer readback in UI process
-                    var bmp: android.graphics.Bitmap? = null
-                    val hb = ShizukuBridge.getTaskSnapshotBuffer(task.taskId)
-                    if (hb != null) {
-                        bmp = ThumbnailCache.decodeAndDownscale(hb, null)
-                    }
+                    val hb = ShizukuBridge.getTaskSnapshotBuffer(task.taskId) ?: continue
+                    var bmp = ThumbnailCache.decodeAndDownscale(hb, null)
 
-                    // Tier-1B: fallback to Shizuku-side JPEG encoding
+                    // Only fall back to Shizuku-side JPEG encoding when a buffer existed but local decode failed
                     if (bmp == null) {
                         val bytes = ShizukuBridge.getTaskThumbnail(
                             taskId = task.taskId,
@@ -1245,6 +1311,7 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
         private const val SCREENSHOT_DEBOUNCE_MS = 300L
         private const val SCREENSHOT_RETRY_DELAY_MS = 1100L
         private const val RECENTS_WARMUP_DEBOUNCE_MS = 100L
+        private const val HUD_REVEAL_DELAY_MS = 65L
         private const val SNAPSHOT_FRESHNESS_MS = 1500L
         private const val WARMUP_SNAPSHOT_COUNT = 12
         private const val LAUNCHABLE_CACHE_TTL_MS = 30_000L

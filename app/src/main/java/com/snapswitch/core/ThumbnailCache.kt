@@ -371,11 +371,11 @@ class ThumbnailCache(val maxEntries: Int = MAX_ENTRIES) {
                 tempBmp = Bitmap.createBitmap(paddedW, dstH, Bitmap.Config.ARGB_8888)
                 plane.buffer.rewind()
                 tempBmp.copyPixelsFromBuffer(plane.buffer)
-                downscaleToRgb565(
-                    Bitmap.createBitmap(tempBmp, 0, 0, dstW, dstH),
-                    dstW,
-                    dstH
-                )
+                val output = Bitmap.createBitmap(dstW, dstH, Bitmap.Config.RGB_565)
+                val canvas = Canvas(output)
+                val paint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.DITHER_FLAG)
+                canvas.drawBitmap(tempBmp, Rect(0, 0, dstW, dstH), Rect(0, 0, dstW, dstH), paint)
+                output
             } catch (_: Throwable) {
                 null
             } finally {

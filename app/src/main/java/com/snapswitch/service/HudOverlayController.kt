@@ -89,6 +89,8 @@ class HudOverlayController(
     private var lastHoverRawX: Float = Float.NaN
     private var lastHoverRawY: Float = Float.NaN
     private val hoverMoveSlopPx: Float = dp(4).toFloat()
+    private var lastLayoutKey: String = ""
+    private var lastBoundPackages: List<String> = emptyList()
 
     var onPageNavigated: ((Int) -> Unit)? = null
     var onCardHovered: ((Int) -> Unit)? = null
@@ -115,7 +117,8 @@ class HudOverlayController(
         val normalBg: GradientDrawable,
         val placeholderBg: GradientDrawable,
         var boundPackageName: String? = null,
-        var boundIndex: Int = -1
+        var boundIndex: Int = -1,
+        var boundBitmap: Bitmap? = null
     )
 
     init {
@@ -324,6 +327,8 @@ class HudOverlayController(
         }
         attached = false
         visible = false
+        lastLayoutKey = ""
+        lastBoundPackages = emptyList()
     }
 
     fun isVisible(): Boolean = visible
@@ -364,6 +369,11 @@ class HudOverlayController(
         currentCardsPerPage = grid.cardsPerPage
         currentTotalPages = grid.totalPages
 
+        val layoutKey = "$screenW:$screenH:$thumbnailsEnabled:$count"
+        val pkgOrder = if (count > 0) tasks.take(count).map { it.packageName } else emptyList()
+        val canReuseLayout = count > 0 && layoutKey == lastLayoutKey && pkgOrder == lastBoundPackages
+        var forceFullSelection = false
+
         val gapPx = dp(CARD_GAP_DP)
         val pageGapPx = dp(PAGE_GAP_DP)
         val panelHorizontalPadding = dp(28)
@@ -395,122 +405,157 @@ class HudOverlayController(
         val viewportWidthPx = visibleCols * fitWidth + (visibleCols - 1) * gapPx
         currentPageStridePx = viewportWidthPx + pageGapPx
 
-        // Detach cards from previous rows before re-distributing into page grids
-        for (pageSlot in pageSlots) {
-            pageSlot.row1.removeAllViews()
-            pageSlot.row2.removeAllViews()
-            pageSlot.row2.visibility = View.GONE
-            pageSlot.root.visibility = View.GONE
-        }
-
-        if (count == 0) {
-            panelColumn.visibility = View.GONE
-            emptyStateText.visibility = View.VISIBLE
-            for (slot in cardSlots) {
-                slot.root.visibility = View.GONE
-                slot.boundPackageName = null
-                slot.boundIndex = -1
-            }
-            currentPage = 0
-        } else {
-            emptyStateText.visibility = View.GONE
-            panelColumn.visibility = View.VISIBLE
-
-            val svLp = scrollView.layoutParams as LinearLayout.LayoutParams
-            svLp.width = viewportWidthPx
-            svLp.height = ViewGroup.LayoutParams.WRAP_CONTENT
-            scrollView.layoutParams = svLp
-
-            ensurePageSlots(grid.totalPages)
-            for (p in 0 until grid.totalPages) {
-                val pageSlot = pageSlots[p]
-                val pLp = pageSlot.root.layoutParams as LinearLayout.LayoutParams
-                pLp.width = viewportWidthPx
-                pLp.height = ViewGroup.LayoutParams.WRAP_CONTENT
-                pLp.marginEnd = if (p == grid.totalPages - 1) 0 else pageGapPx
-                pageSlot.root.layoutParams = pLp
-                pageSlot.root.visibility = View.VISIBLE
-            }
-
-            for (i in 0 until cardSlots.size) {
+        if (canReuseLayout) {
+            // Fast path: skip removeAllViews/addView and only refresh changed bitmaps
+            for (i in 0 until count) {
                 val slot = cardSlots[i]
-                if (i >= count) {
-                    slot.root.visibility = View.GONE
-                    slot.boundPackageName = null
-                    slot.boundIndex = -1
-                    continue
-                }
-
                 val task = tasks[i]
-                val meta = metadataCache.get(task.packageName)
                 val thumb: Bitmap? = if (thumbnailsEnabled) {
                     thumbnailCache.get(task.taskId, task.packageName)
                 } else {
                     null
                 }
-
-                slot.boundPackageName = task.packageName
-                slot.boundIndex = i
-
-                val pageIdx = i / grid.cardsPerPage
-                val indexInPage = i % grid.cardsPerPage
-                val rowIdx = indexInPage / grid.columns
-                val colIdx = indexInPage % grid.columns
-
-                val pageStart = pageIdx * grid.cardsPerPage
-                val itemsOnPage = min(grid.cardsPerPage, count - pageStart)
-                val itemsInRow = if (rowIdx == 0) {
-                    min(grid.columns, itemsOnPage)
-                } else {
-                    (itemsOnPage - grid.columns).coerceAtLeast(0)
+                if (slot.boundBitmap !== thumb) {
+                    slot.boundBitmap = thumb
+                    slot.thumbView.animate().cancel()
+                    if (thumb != null && !thumb.isRecycled) {
+                        slot.thumbView.setImageBitmap(thumb)
+                        slot.thumbView.alpha = if (i == selectedIndex) 1.0f else UNSELECTED_THUMB_ALPHA
+                        slot.thumbView.visibility = View.VISIBLE
+                        slot.fallbackIconView.visibility = View.GONE
+                    } else {
+                        slot.thumbView.setImageDrawable(null)
+                        slot.thumbView.alpha = UNSELECTED_THUMB_ALPHA
+                        slot.thumbView.visibility = View.GONE
+                        slot.fallbackIconView.visibility = View.VISIBLE
+                    }
                 }
-                val isLastInRow = colIdx == itemsInRow - 1
+            }
+        } else {
+            forceFullSelection = true
+            lastLayoutKey = layoutKey
+            lastBoundPackages = pkgOrder
 
-                val lp = slot.root.layoutParams as LinearLayout.LayoutParams
-                lp.width = fitWidth
-                lp.marginEnd = if (isLastInRow) 0 else gapPx
-                slot.root.layoutParams = lp
-
-                val thumbLp = slot.thumbContainer.layoutParams as LinearLayout.LayoutParams
-                thumbLp.width = ViewGroup.LayoutParams.MATCH_PARENT
-                thumbLp.height = thumbH
-                slot.thumbContainer.layoutParams = thumbLp
-
-                slot.placeholderBg.colors = intArrayOf(meta.tintColorTop, meta.tintColorBottom)
-                slot.thumbContainer.background = slot.placeholderBg
-
-                slot.thumbView.animate().cancel()
-                if (thumb != null && !thumb.isRecycled) {
-                    slot.thumbView.setImageBitmap(thumb)
-                    slot.thumbView.alpha = if (i == selectedIndex) 1.0f else UNSELECTED_THUMB_ALPHA
-                    slot.thumbView.visibility = View.VISIBLE
-                    slot.fallbackIconView.visibility = View.GONE
-                } else {
-                    slot.thumbView.setImageDrawable(null)
-                    slot.thumbView.alpha = UNSELECTED_THUMB_ALPHA
-                    slot.thumbView.visibility = View.GONE
-                    slot.fallbackIconView.setImageDrawable(meta.icon)
-                    slot.fallbackIconView.visibility = View.VISIBLE
-                }
-
-                slot.smallIconView.setImageDrawable(meta.icon)
-                slot.labelView.text = meta.label
-                slot.root.visibility = View.VISIBLE
-
-                val targetRow = if (rowIdx == 0) pageSlots[pageIdx].row1 else pageSlots[pageIdx].row2
-                (slot.root.parent as? ViewGroup)?.removeView(slot.root)
-                targetRow.addView(slot.root)
+            // Detach cards from previous rows before re-distributing into page grids
+            for (pageSlot in pageSlots) {
+                pageSlot.row1.removeAllViews()
+                pageSlot.row2.removeAllViews()
+                pageSlot.row2.visibility = View.GONE
+                pageSlot.root.visibility = View.GONE
             }
 
-            for (p in 0 until grid.totalPages) {
-                val pageSlot = pageSlots[p]
-                if (pageSlot.row2.childCount > 0) {
-                    val r2Lp = pageSlot.row2.layoutParams as LinearLayout.LayoutParams
-                    r2Lp.topMargin = dp(ROW_GAP_DP)
-                    pageSlot.row2.layoutParams = r2Lp
-                    pageSlot.row2.visibility = View.VISIBLE
-                } else {
-                    pageSlot.row2.visibility = View.GONE
+            if (count == 0) {
+                panelColumn.visibility = View.GONE
+                emptyStateText.visibility = View.VISIBLE
+                for (slot in cardSlots) {
+                    slot.root.visibility = View.GONE
+                    slot.boundPackageName = null
+                    slot.boundIndex = -1
+                    slot.boundBitmap = null
+                }
+                currentPage = 0
+            } else {
+                emptyStateText.visibility = View.GONE
+                panelColumn.visibility = View.VISIBLE
+
+                val svLp = scrollView.layoutParams as LinearLayout.LayoutParams
+                svLp.width = viewportWidthPx
+                svLp.height = ViewGroup.LayoutParams.WRAP_CONTENT
+                scrollView.layoutParams = svLp
+
+                ensurePageSlots(grid.totalPages)
+                for (p in 0 until grid.totalPages) {
+                    val pageSlot = pageSlots[p]
+                    val pLp = pageSlot.root.layoutParams as LinearLayout.LayoutParams
+                    pLp.width = viewportWidthPx
+                    pLp.height = ViewGroup.LayoutParams.WRAP_CONTENT
+                    pLp.marginEnd = if (p == grid.totalPages - 1) 0 else pageGapPx
+                    pageSlot.root.layoutParams = pLp
+                    pageSlot.root.visibility = View.VISIBLE
+                }
+
+                for (i in 0 until cardSlots.size) {
+                    val slot = cardSlots[i]
+                    if (i >= count) {
+                        slot.root.visibility = View.GONE
+                        slot.boundPackageName = null
+                        slot.boundIndex = -1
+                        slot.boundBitmap = null
+                        continue
+                    }
+
+                    val task = tasks[i]
+                    val meta = metadataCache.get(task.packageName)
+                    val thumb: Bitmap? = if (thumbnailsEnabled) {
+                        thumbnailCache.get(task.taskId, task.packageName)
+                    } else {
+                        null
+                    }
+
+                    slot.boundPackageName = task.packageName
+                    slot.boundIndex = i
+                    slot.boundBitmap = thumb
+
+                    val pageIdx = i / grid.cardsPerPage
+                    val indexInPage = i % grid.cardsPerPage
+                    val rowIdx = indexInPage / grid.columns
+                    val colIdx = indexInPage % grid.columns
+
+                    val pageStart = pageIdx * grid.cardsPerPage
+                    val itemsOnPage = min(grid.cardsPerPage, count - pageStart)
+                    val itemsInRow = if (rowIdx == 0) {
+                        min(grid.columns, itemsOnPage)
+                    } else {
+                        (itemsOnPage - grid.columns).coerceAtLeast(0)
+                    }
+                    val isLastInRow = colIdx == itemsInRow - 1
+
+                    val lp = slot.root.layoutParams as LinearLayout.LayoutParams
+                    lp.width = fitWidth
+                    lp.marginEnd = if (isLastInRow) 0 else gapPx
+                    slot.root.layoutParams = lp
+
+                    val thumbLp = slot.thumbContainer.layoutParams as LinearLayout.LayoutParams
+                    thumbLp.width = ViewGroup.LayoutParams.MATCH_PARENT
+                    thumbLp.height = thumbH
+                    slot.thumbContainer.layoutParams = thumbLp
+
+                    slot.placeholderBg.colors = intArrayOf(meta.tintColorTop, meta.tintColorBottom)
+                    slot.thumbContainer.background = slot.placeholderBg
+
+                    slot.thumbView.animate().cancel()
+                    if (thumb != null && !thumb.isRecycled) {
+                        slot.thumbView.setImageBitmap(thumb)
+                        slot.thumbView.alpha = if (i == selectedIndex) 1.0f else UNSELECTED_THUMB_ALPHA
+                        slot.thumbView.visibility = View.VISIBLE
+                        slot.fallbackIconView.visibility = View.GONE
+                    } else {
+                        slot.thumbView.setImageDrawable(null)
+                        slot.thumbView.alpha = UNSELECTED_THUMB_ALPHA
+                        slot.thumbView.visibility = View.GONE
+                        slot.fallbackIconView.setImageDrawable(meta.icon)
+                        slot.fallbackIconView.visibility = View.VISIBLE
+                    }
+
+                    slot.smallIconView.setImageDrawable(meta.icon)
+                    slot.labelView.text = meta.label
+                    slot.root.visibility = View.VISIBLE
+
+                    val targetRow = if (rowIdx == 0) pageSlots[pageIdx].row1 else pageSlots[pageIdx].row2
+                    (slot.root.parent as? ViewGroup)?.removeView(slot.root)
+                    targetRow.addView(slot.root)
+                }
+
+                for (p in 0 until grid.totalPages) {
+                    val pageSlot = pageSlots[p]
+                    if (pageSlot.row2.childCount > 0) {
+                        val r2Lp = pageSlot.row2.layoutParams as LinearLayout.LayoutParams
+                        r2Lp.topMargin = dp(ROW_GAP_DP)
+                        pageSlot.row2.layoutParams = r2Lp
+                        pageSlot.row2.visibility = View.VISIBLE
+                    } else {
+                        pageSlot.row2.visibility = View.GONE
+                    }
                 }
             }
         }
@@ -532,6 +577,10 @@ class HudOverlayController(
         val wasVisible = visible
         if (!wasVisible) {
             resetHoverState()
+            rootContainer.animate().cancel()
+            rootContainer.alpha = 0f
+            rootContainer.scaleX = 0.97f
+            rootContainer.scaleY = 0.97f
         }
         rootContainer.visibility = View.VISIBLE
         visible = true
@@ -541,10 +590,20 @@ class HudOverlayController(
         } catch (_: Throwable) {
         }
 
+        if (!wasVisible) {
+            rootContainer.animate()
+                .alpha(1f)
+                .scaleX(1f)
+                .scaleY(1f)
+                .setDuration(ENTRANCE_DURATION_MS)
+                .setInterpolator(pageInterpolator)
+                .start()
+        }
+
         val clampedIndex = if (count > 0) selectedIndex.coerceIn(0, count - 1) else -1
         val targetPage = if (clampedIndex >= 0) HudPaginator.pageForIndex(clampedIndex, grid.cardsPerPage) else 0
         currentPage = targetPage
-        applySelectionVisuals(clampedIndex)
+        applySelectionVisuals(clampedIndex, forceAll = forceFullSelection || !wasVisible)
         updatePaginationChrome(clampedIndex, targetPage)
 
         // Snap directly to initial page when opening; preserve animated page tracking on refresh
@@ -611,6 +670,7 @@ class HudOverlayController(
             val wasPlaceholder = slot.thumbView.visibility != View.VISIBLE || slot.thumbView.drawable == null
             val targetAlpha = if (i == currentSelectedIndex) 1.0f else UNSELECTED_THUMB_ALPHA
 
+            slot.boundBitmap = bitmap
             slot.thumbView.animate().cancel()
             slot.thumbView.setImageBitmap(bitmap)
             slot.thumbView.visibility = View.VISIBLE
@@ -631,6 +691,10 @@ class HudOverlayController(
     fun hide() {
         cancelPageScrollAnimation()
         resetHoverState()
+        rootContainer.animate().cancel()
+        rootContainer.alpha = 1f
+        rootContainer.scaleX = 1f
+        rootContainer.scaleY = 1f
         if (!attached) return
         visible = false
         currentSelectedIndex = -1
@@ -645,22 +709,35 @@ class HudOverlayController(
         }
     }
 
-    private fun applySelectionVisuals(selectedIndex: Int) {
+    private fun applySelectionVisuals(selectedIndex: Int, forceAll: Boolean = false) {
+        val oldIndex = currentSelectedIndex
         currentSelectedIndex = selectedIndex
-        for (i in 0 until activeCount) {
-            val slot = cardSlots[i]
-            val isSelected = i == selectedIndex
-            slot.root.background = if (isSelected) slot.selectedBg else slot.normalBg
-            slot.root.elevation = if (isSelected) dp(6).toFloat() else 0f
-            slot.labelView.setTextColor(if (isSelected) COLOR_TEXT_PRIMARY else COLOR_TEXT_SECONDARY)
-            slot.footer.alpha = if (isSelected) 1.0f else 0.88f
-            slot.closeBtn.alpha = if (isSelected) 1.0f else 0.55f
-            if (!isSelected) {
-                slot.closeBtn.background = slot.closeNormalBg
+        if (forceAll) {
+            for (i in 0 until activeCount) {
+                styleCardSelection(i, isSelected = i == selectedIndex)
             }
-            if (slot.thumbView.visibility == View.VISIBLE) {
-                slot.thumbView.alpha = if (isSelected) 1.0f else UNSELECTED_THUMB_ALPHA
-            }
+            return
+        }
+        if (oldIndex == selectedIndex) return
+        if (oldIndex in 0 until activeCount) {
+            styleCardSelection(oldIndex, isSelected = false)
+        }
+        if (selectedIndex in 0 until activeCount) {
+            styleCardSelection(selectedIndex, isSelected = true)
+        }
+    }
+
+    private fun styleCardSelection(index: Int, isSelected: Boolean) {
+        val slot = cardSlots[index]
+        slot.root.background = if (isSelected) slot.selectedBg else slot.normalBg
+        slot.labelView.setTextColor(if (isSelected) COLOR_TEXT_PRIMARY else COLOR_TEXT_SECONDARY)
+        slot.footer.alpha = if (isSelected) 1.0f else 0.88f
+        slot.closeBtn.alpha = if (isSelected) 1.0f else 0.55f
+        if (!isSelected) {
+            slot.closeBtn.background = slot.closeNormalBg
+        }
+        if (slot.thumbView.visibility == View.VISIBLE) {
+            slot.thumbView.alpha = if (isSelected) 1.0f else UNSELECTED_THUMB_ALPHA
         }
     }
 
@@ -1078,6 +1155,28 @@ class HudOverlayController(
         cardRoot.setOnHoverListener { _, event ->
             handlePointerHover(event, cardIndex = slot.boundIndex)
         }
+        cardRoot.setOnTouchListener { _, event ->
+            if (event.actionMasked == MotionEvent.ACTION_DOWN &&
+                (event.buttonState and MotionEvent.BUTTON_TERTIARY) != 0
+            ) {
+                val idx = slot.boundIndex
+                if (idx >= 0) onCardCloseClicked?.invoke(idx)
+                true
+            } else {
+                false
+            }
+        }
+        cardRoot.setOnGenericMotionListener { _, event ->
+            if (event.actionMasked == MotionEvent.ACTION_BUTTON_PRESS &&
+                event.actionButton == MotionEvent.BUTTON_TERTIARY
+            ) {
+                val idx = slot.boundIndex
+                if (idx >= 0) onCardCloseClicked?.invoke(idx)
+                true
+            } else {
+                false
+            }
+        }
         closeBtn.setOnClickListener {
             val idx = slot.boundIndex
             if (idx >= 0) onCardCloseClicked?.invoke(idx)
@@ -1115,6 +1214,7 @@ class HudOverlayController(
         private const val CARD_FOOTER_AND_PAD_DP = 46
         private const val UNSELECTED_THUMB_ALPHA = 0.88f
         private const val PAGE_SLIDE_DURATION_MS = 130L
+        private const val ENTRANCE_DURATION_MS = 90L
         private const val CROSSFADE_DURATION_MS = 60L
 
         private const val COLOR_GLASS_BG = 0xD914161A.toInt()

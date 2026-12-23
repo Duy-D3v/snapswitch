@@ -9,6 +9,7 @@ import com.snapswitch.core.CycleStateMachine.Companion.KEYCODE_DPAD_LEFT
 import com.snapswitch.core.CycleStateMachine.Companion.KEYCODE_DPAD_RIGHT
 import com.snapswitch.core.CycleStateMachine.Companion.KEYCODE_DPAD_UP
 import com.snapswitch.core.CycleStateMachine.Companion.KEYCODE_ESCAPE
+import com.snapswitch.core.CycleStateMachine.Companion.KEYCODE_FORWARD_DEL
 import com.snapswitch.core.CycleStateMachine.Companion.KEYCODE_GRAVE
 import com.snapswitch.core.CycleStateMachine.Companion.KEYCODE_Q
 import com.snapswitch.core.CycleStateMachine.Companion.KEYCODE_SHIFT_LEFT
@@ -208,5 +209,23 @@ class CycleStateMachineTest {
         val release = sm.onKeyEvent(ACTION_UP, KEYCODE_ALT_LEFT)
         assertTrue(release.consumed)
         assertEquals(Action.CommitSelection(4), release.action)
+    }
+
+    @Test
+    fun deleteKeyClosesSelectedAppOnlyWhenHudIsVisible() {
+        val sm = CycleStateMachine()
+        assertFalse(sm.onKeyEvent(ACTION_DOWN, KEYCODE_FORWARD_DEL).consumed)
+
+        sm.onKeyEvent(ACTION_DOWN, KEYCODE_ALT_LEFT)
+        sm.onKeyEvent(ACTION_DOWN, KEYCODE_TAB) { 4 }
+        assertEquals(1, sm.selectedIndex)
+
+        val close = sm.onKeyEvent(ACTION_DOWN, KEYCODE_FORWARD_DEL)
+        assertTrue(close.consumed)
+        assertEquals(Action.CloseSelected(1), close.action)
+        assertTrue(sm.onKeyEvent(ACTION_UP, KEYCODE_FORWARD_DEL).consumed)
+
+        sm.onExternalDismiss()
+        assertFalse(sm.onKeyEvent(ACTION_DOWN, KEYCODE_FORWARD_DEL).consumed)
     }
 }
