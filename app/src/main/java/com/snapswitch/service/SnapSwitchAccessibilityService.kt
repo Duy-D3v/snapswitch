@@ -27,6 +27,7 @@ import com.snapswitch.core.SnapSwitchPrefs
 import com.snapswitch.core.ThumbnailCache
 import com.snapswitch.shizuku.ShizukuBridge
 import rikka.shizuku.Shizuku
+import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
@@ -261,6 +262,7 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
         }
 
         metadataCache = AppMetadataCache(this, maxEntries = 48)
+        thumbnailCache.attachDiskCache(File(cacheDir, "thumbs"))
         hudController = HudOverlayController(
             context = this,
             metadataCache = metadataCache,
@@ -872,7 +874,10 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
         } else {
             current.substringBefore(" •", "Switch: --")
         }
-        val summary = "$switchPart • Recents: $recentsCount"
+        val thumbHits = warmRecentsCache.count {
+            thumbnailCache.get(it.taskId, it.packageName) != null
+        }
+        val summary = "$switchPart • Recents: $recentsCount • Thumbs: $thumbHits/$recentsCount"
         lastPerfSummary = summary
         keyDebugListener?.invoke("$summary\nKey: $lastKeySummary")
     }
@@ -925,54 +930,88 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
         }
 
         snapshotExecutor.execute {
-            val t0 = SystemClock.elapsedRealtime()
-            val ordered = buildPriorityOrder(tasks, priorityIndex)
-            var fetched = 0
-            for (task in ordered) {
-                if (!prefs.thumbnailsEnabled) break
-                if (requireVisibleHud && hudSessionId.get() != sessionId) break
-                if (task.taskId <= 0) continue
-                // System TaskSnapshot always wins over Tier-2 screenshots
-                if (thumbnailCache.isFreshSnapshot(task.packageName, SNAPSHOT_FRESHNESS_MS)) continue
+            try {
+                val t0 = SystemClock.elapsedRealtime()
+                val ordered = buildPriorityOrder(tasks, priorityIndex)
+                var fetched = 0
+                for (task in ordered) {
+                    if (!prefs.thumbnailsEnabled) break
+                    if (requireVisibleHud && hudSessionId.get() != sessionId) break
 
-                val bytes = ShizukuBridge.getTaskThumbnail(
-                    taskId = task.taskId,
-                    maxWidth = ThumbnailCache.MAX_WIDTH,
-                    maxHeight = ThumbnailCache.MAX_HEIGHT
-                ) ?: continue
-                if (bytes.isEmpty()) continue
+                    // Fast path: load persisted preview from disk cache so cards appear immediately
+                    if (thumbnailCache.get(task.taskId, task.packageName) == null) {
+                        val diskBmp = thumbnailCache.loadFromDiskIfPresent(task.taskId, task.packageName)
+                        if (diskBmp != null) {
+                            mainHandler.post {
+                                if (hudController.isVisible() && hudSessionId.get() == sessionId) {
+                                    hudController.updateCardThumbnail(
+                                        packageName = task.packageName,
+                                        bitmap = diskBmp,
+                                        animateCrossfade = true
+                                    )
+                                }
+                            }
+                        }
+                    }
 
-                val bmp = ThumbnailCache.decodeCompressedBytes(bytes) ?: continue
-                thumbnailCache.put(
-                    taskId = task.taskId,
-                    packageName = task.packageName,
-                    bitmap = bmp,
-                    source = ThumbnailCache.ThumbSource.SNAPSHOT
-                )
-                fetched++
+                    if (task.taskId <= 0) continue
+                    // System TaskSnapshot always wins over Tier-2 screenshots & disk cache
+                    if (thumbnailCache.isFreshSnapshot(task.packageName, SNAPSHOT_FRESHNESS_MS)) continue
 
-                mainHandler.post {
-                    if (hudController.isVisible() && hudSessionId.get() == sessionId) {
-                        hudController.updateCardThumbnail(
-                            packageName = task.packageName,
-                            bitmap = bmp,
-                            animateCrossfade = true
+                    // Tier-1A: zero-copy HardwareBuffer IPC + GPU HardwareRenderer readback in UI process
+                    var bmp: android.graphics.Bitmap? = null
+                    val hb = ShizukuBridge.getTaskSnapshotBuffer(task.taskId)
+                    if (hb != null) {
+                        bmp = ThumbnailCache.decodeAndDownscale(hb, null)
+                    }
+
+                    // Tier-1B: fallback to Shizuku-side JPEG encoding
+                    if (bmp == null) {
+                        val bytes = ShizukuBridge.getTaskThumbnail(
+                            taskId = task.taskId,
+                            maxWidth = ThumbnailCache.MAX_WIDTH,
+                            maxHeight = ThumbnailCache.MAX_HEIGHT
+                        )
+                        if (bytes != null && bytes.isNotEmpty()) {
+                            bmp = ThumbnailCache.decodeCompressedBytes(bytes)
+                        }
+                    }
+
+                    val finalBmp = bmp ?: continue
+                    thumbnailCache.put(
+                        taskId = task.taskId,
+                        packageName = task.packageName,
+                        bitmap = finalBmp,
+                        source = ThumbnailCache.ThumbSource.SNAPSHOT
+                    )
+                    thumbnailCache.persistToDisk(task.packageName, finalBmp)
+                    fetched++
+
+                    mainHandler.post {
+                        if (hudController.isVisible() && hudSessionId.get() == sessionId) {
+                            hudController.updateCardThumbnail(
+                                packageName = task.packageName,
+                                bitmap = finalBmp,
+                                animateCrossfade = true
+                            )
+                        }
+                    }
+                }
+
+                if (logHitRate) {
+                    val elapsed = SystemClock.elapsedRealtime() - t0
+                    mainHandler.post {
+                        Log.i(
+                            VERIFY_TAG,
+                            "verify=thumbnails fetched=$fetched elapsedMs=$elapsed " +
+                                "thumbs=[${formatThumbBreakdown(tasks)}] " +
+                                "pagination=[${hudController.getPaginationSummary()}] " +
+                                "diag=[${ShizukuBridge.getDiagnostics()}]"
                         )
                     }
                 }
-            }
-
-            if (logHitRate) {
-                val elapsed = SystemClock.elapsedRealtime() - t0
-                mainHandler.post {
-                    Log.i(
-                        VERIFY_TAG,
-                        "verify=thumbnails fetched=$fetched elapsedMs=$elapsed " +
-                            "thumbs=[${formatThumbBreakdown(tasks)}] " +
-                            "pagination=[${hudController.getPaginationSummary()}] " +
-                            "diag=[${ShizukuBridge.getDiagnostics()}]"
-                    )
-                }
+            } catch (t: Throwable) {
+                Log.e(VERIFY_TAG, "fetchSnapshotsForTasksAsync guard caught: ${t.message}", t)
             }
         }
     }
@@ -1062,7 +1101,10 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
                                     bitmap = bmp,
                                     source = ThumbnailCache.ThumbSource.SCREENSHOT
                                 )
+                                thumbnailCache.persistToDisk(targetPkg, bmp)
                             }
+                        } catch (t: Throwable) {
+                            Log.w(VERIFY_TAG, "captureThumbnail onSuccess guard: ${t.message}")
                         } finally {
                             isCapturingScreenshot.set(false)
                         }
@@ -1200,11 +1242,11 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
         const val EXTRA_MODE = "mode"
         const val EXTRA_VERIFY = "verify"
 
-        private const val SCREENSHOT_DEBOUNCE_MS = 450L
+        private const val SCREENSHOT_DEBOUNCE_MS = 300L
         private const val SCREENSHOT_RETRY_DELAY_MS = 1100L
         private const val RECENTS_WARMUP_DEBOUNCE_MS = 100L
         private const val SNAPSHOT_FRESHNESS_MS = 1500L
-        private const val WARMUP_SNAPSHOT_COUNT = 6
+        private const val WARMUP_SNAPSHOT_COUNT = 12
         private const val LAUNCHABLE_CACHE_TTL_MS = 30_000L
 
         @Volatile

@@ -5,12 +5,18 @@ import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ColorSpace
+import android.graphics.HardwareRenderer
 import android.graphics.Paint
+import android.graphics.PixelFormat
 import android.graphics.Rect
+import android.graphics.RenderNode
 import android.graphics.drawable.Drawable
 import android.hardware.HardwareBuffer
+import android.media.ImageReader
 import android.os.SystemClock
 import android.util.LruCache
+import java.io.File
+import java.io.FileOutputStream
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -40,6 +46,77 @@ class ThumbnailCache(val maxEntries: Int = MAX_ENTRIES) {
 
     private val taskIdToPackage = ConcurrentHashMap<Int, String>()
     private val entryMeta = ConcurrentHashMap<String, EntryMeta>()
+
+    @Volatile
+    private var diskCacheDir: File? = null
+
+    fun attachDiskCache(dir: File) {
+        try {
+            if (!dir.exists()) dir.mkdirs()
+            diskCacheDir = if (dir.isDirectory) dir else null
+        } catch (_: Throwable) {
+            diskCacheDir = null
+        }
+    }
+
+    fun persistToDisk(packageName: String, bitmap: Bitmap) {
+        val dir = diskCacheDir ?: return
+        if (packageName.isBlank() || bitmap.isRecycled) return
+        val file = diskFileFor(dir, packageName)
+        val tmpFile = File(dir, "${file.name}.tmp")
+        try {
+            FileOutputStream(tmpFile).use { out ->
+                if (bitmap.compress(Bitmap.CompressFormat.JPEG, DISK_JPEG_QUALITY, out)) {
+                    out.flush()
+                } else {
+                    tmpFile.delete()
+                    return
+                }
+            }
+            if (!tmpFile.renameTo(file)) {
+                tmpFile.copyTo(file, overwrite = true)
+                tmpFile.delete()
+            }
+        } catch (_: Throwable) {
+            try {
+                tmpFile.delete()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    fun loadFromDiskIfPresent(taskId: Int, packageName: String): Bitmap? {
+        get(taskId, packageName)?.let { return it }
+        val dir = diskCacheDir ?: return null
+        if (packageName.isBlank()) return null
+        val file = diskFileFor(dir, packageName)
+        if (!file.isFile || file.length() <= 0L) return null
+        val bmp = try {
+            val opts = BitmapFactory.Options().apply {
+                inPreferredConfig = Bitmap.Config.RGB_565
+            }
+            BitmapFactory.decodeFile(file.absolutePath, opts)
+        } catch (_: Throwable) {
+            null
+        } ?: return null
+        put(taskId, packageName, bmp, ThumbSource.SCREENSHOT)
+        return bmp
+    }
+
+    private fun deleteDiskFile(packageName: String) {
+        val dir = diskCacheDir ?: return
+        if (packageName.isBlank()) return
+        try {
+            val f = diskFileFor(dir, packageName)
+            if (f.exists()) f.delete()
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun diskFileFor(dir: File, packageName: String): File {
+        val safe = packageName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+        return File(dir, "$safe.jpg")
+    }
 
     fun get(taskId: Int, packageName: String): Bitmap? {
         if (taskId > 0) {
@@ -115,6 +192,7 @@ class ThumbnailCache(val maxEntries: Int = MAX_ENTRIES) {
         cache.remove(packageName)
         entryMeta.remove(packageName)
         taskIdToPackage.entries.removeIf { (_, pkg) -> pkg == packageName }
+        deleteDiskFile(packageName)
     }
 
     /**
@@ -129,6 +207,20 @@ class ThumbnailCache(val maxEntries: Int = MAX_ENTRIES) {
         }
         entryMeta.keys.retainAll(activePackages)
         taskIdToPackage.entries.removeIf { (_, pkg) -> pkg !in activePackages }
+        val dir = diskCacheDir
+        if (dir != null && dir.isDirectory) {
+            val allowedNames = activePackages.mapTo(HashSet(activePackages.size * 2)) {
+                diskFileFor(dir, it).name
+            }
+            try {
+                dir.listFiles()?.forEach { file ->
+                    if (file.isFile && file.name !in allowedNames) {
+                        file.delete()
+                    }
+                }
+            } catch (_: Throwable) {
+            }
+        }
     }
 
     fun trimToSize(maxSize: Int) {
@@ -143,6 +235,13 @@ class ThumbnailCache(val maxEntries: Int = MAX_ENTRIES) {
         taskIdToPackage.clear()
         entryMeta.clear()
         cache.evictAll()
+        val dir = diskCacheDir
+        if (dir != null && dir.isDirectory) {
+            try {
+                dir.listFiles()?.forEach { if (it.isFile) it.delete() }
+            } catch (_: Throwable) {
+            }
+        }
     }
 
     fun size(): Int = cache.size()
@@ -161,6 +260,7 @@ class ThumbnailCache(val maxEntries: Int = MAX_ENTRIES) {
         const val MAX_ENTRIES = 24
         const val MAX_WIDTH = 480
         const val MAX_HEIGHT = 300
+        private const val DISK_JPEG_QUALITY = 78
 
         private const val DEFAULT_TINT_TOP = 0xFF232834.toInt()
         private const val DEFAULT_TINT_BOTTOM = 0xFF151820.toInt()
@@ -188,11 +288,20 @@ class ThumbnailCache(val maxEntries: Int = MAX_ENTRIES) {
             var hwBitmap: Bitmap? = null
             var swBitmap: Bitmap? = null
             try {
-                hwBitmap = Bitmap.wrapHardwareBuffer(hardwareBuffer, colorSpace) ?: return null
+                if (hardwareBuffer.isClosed || hardwareBuffer.width <= 0 || hardwareBuffer.height <= 0) {
+                    return null
+                }
+                hwBitmap = Bitmap.wrapHardwareBuffer(hardwareBuffer, colorSpace)
+                    ?: (if (colorSpace != null) Bitmap.wrapHardwareBuffer(hardwareBuffer, null) else null)
+                    ?: Bitmap.wrapHardwareBuffer(hardwareBuffer, ColorSpace.get(ColorSpace.Named.SRGB))
+                    ?: return null
                 swBitmap = hwBitmap.copy(Bitmap.Config.RGB_565, false)
                     ?: hwBitmap.copy(Bitmap.Config.ARGB_8888, false)
-                    ?: return null
-                return downscaleToRgb565(swBitmap, MAX_WIDTH, MAX_HEIGHT)
+                if (swBitmap != null) {
+                    return downscaleToRgb565(swBitmap, MAX_WIDTH, MAX_HEIGHT)
+                }
+                // Fallback for GPU-only UBWC TaskSnapshot buffers (Qualcomm Adreno / HyperOS)
+                return renderHardwareBitmapToRgb565(hwBitmap, MAX_WIDTH, MAX_HEIGHT)
             } catch (_: Throwable) {
                 return null
             } finally {
@@ -204,6 +313,83 @@ class ThumbnailCache(val maxEntries: Int = MAX_ENTRIES) {
                 }
                 try {
                     hardwareBuffer.close()
+                } catch (_: Throwable) {
+                }
+            }
+        }
+
+        private fun renderHardwareBitmapToRgb565(
+            hwBitmap: Bitmap,
+            maxWidth: Int,
+            maxHeight: Int
+        ): Bitmap? {
+            val srcW = hwBitmap.width.coerceAtLeast(1)
+            val srcH = hwBitmap.height.coerceAtLeast(1)
+            val scale = min(
+                min(maxWidth.toFloat() / srcW.toFloat(), maxHeight.toFloat() / srcH.toFloat()),
+                1.0f
+            )
+            val dstW = (srcW * scale).roundToInt().coerceAtLeast(1)
+            val dstH = (srcH * scale).roundToInt().coerceAtLeast(1)
+
+            var reader: ImageReader? = null
+            var renderer: HardwareRenderer? = null
+            var image: android.media.Image? = null
+            var tempBmp: Bitmap? = null
+            return try {
+                reader = ImageReader.newInstance(
+                    dstW,
+                    dstH,
+                    PixelFormat.RGBA_8888,
+                    1,
+                    HardwareBuffer.USAGE_GPU_COLOR_OUTPUT or HardwareBuffer.USAGE_CPU_READ_OFTEN
+                )
+                renderer = HardwareRenderer().apply {
+                    setSurface(reader.surface)
+                }
+                val node = RenderNode("SnapSwitchThumbReadback").apply {
+                    setPosition(0, 0, dstW, dstH)
+                    val canvas = beginRecording(dstW, dstH)
+                    canvas.drawBitmap(
+                        hwBitmap,
+                        Rect(0, 0, srcW, srcH),
+                        Rect(0, 0, dstW, dstH),
+                        Paint(Paint.FILTER_BITMAP_FLAG)
+                    )
+                    endRecording()
+                }
+                renderer.setContentRoot(node)
+                renderer.createRenderRequest()
+                    .setWaitForPresent(true)
+                    .syncAndDraw()
+
+                image = reader.acquireLatestImage() ?: return null
+                val plane = image.planes.firstOrNull() ?: return null
+                val rowStride = plane.rowStride
+                val pixelStride = plane.pixelStride.coerceAtLeast(4)
+                val paddedW = (rowStride / pixelStride).coerceAtLeast(dstW)
+                tempBmp = Bitmap.createBitmap(paddedW, dstH, Bitmap.Config.ARGB_8888)
+                plane.buffer.rewind()
+                tempBmp.copyPixelsFromBuffer(plane.buffer)
+                downscaleToRgb565(
+                    Bitmap.createBitmap(tempBmp, 0, 0, dstW, dstH),
+                    dstW,
+                    dstH
+                )
+            } catch (_: Throwable) {
+                null
+            } finally {
+                if (tempBmp != null && !tempBmp.isRecycled) tempBmp.recycle()
+                try {
+                    image?.close()
+                } catch (_: Throwable) {
+                }
+                try {
+                    renderer?.destroy()
+                } catch (_: Throwable) {
+                }
+                try {
+                    reader?.close()
                 } catch (_: Throwable) {
                 }
             }

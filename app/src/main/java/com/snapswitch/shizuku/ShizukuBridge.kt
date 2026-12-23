@@ -3,6 +3,8 @@ package com.snapswitch.shizuku
 import android.content.ComponentName
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
+import android.graphics.ColorSpace
+import android.hardware.HardwareBuffer
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
@@ -286,6 +288,20 @@ object ShizukuBridge {
         } catch (t: Throwable) {
             Log.w(TAG, "Shizuku removeTask($taskId) failed: ${t.message}")
             false
+        }
+    }
+
+    fun getTaskSnapshotBuffer(taskId: Int): HardwareBuffer? {
+        if (taskId <= 0) return null
+        val svc = getAliveService() ?: return null
+        return try {
+            svc.getTaskSnapshotBuffer(taskId)
+        } catch (re: RemoteException) {
+            handleRemoteFailure("getTaskSnapshotBuffer($taskId)", re)
+            null
+        } catch (t: Throwable) {
+            Log.w(TAG, "Shizuku getTaskSnapshotBuffer($taskId) failed: ${t.message}")
+            null
         }
     }
 

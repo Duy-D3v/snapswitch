@@ -4,7 +4,9 @@
 set -euo pipefail
 
 DEFAULT_APK="app/build/outputs/apk/release/app-release.apk"
-if [[ ! -f "$DEFAULT_APK" && -f "releases/SnapSwitch-v1.0.8-release.apk" ]]; then
+if [[ ! -f "$DEFAULT_APK" && -f "releases/SnapSwitch-v1.0.9-release.apk" ]]; then
+  DEFAULT_APK="releases/SnapSwitch-v1.0.9-release.apk"
+elif [[ ! -f "$DEFAULT_APK" && -f "releases/SnapSwitch-v1.0.8-release.apk" ]]; then
   DEFAULT_APK="releases/SnapSwitch-v1.0.8-release.apk"
 elif [[ ! -f "$DEFAULT_APK" && -f "releases/SnapSwitch-v1.0.7-release.apk" ]]; then
   DEFAULT_APK="releases/SnapSwitch-v1.0.7-release.apk"

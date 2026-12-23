@@ -1,5 +1,6 @@
 package com.snapswitch;
 
+import android.hardware.HardwareBuffer;
 import com.snapswitch.RecentTaskInfo;
 
 interface ISwitcherService {
@@ -25,4 +26,6 @@ interface ISwitcherService {
     byte[] getTaskThumbnail(int taskId, int maxWidth, int maxHeight) = 6;
 
     boolean removeTask(int taskId, String packageName) = 7;
+
+    HardwareBuffer getTaskSnapshotBuffer(int taskId) = 8;
 }

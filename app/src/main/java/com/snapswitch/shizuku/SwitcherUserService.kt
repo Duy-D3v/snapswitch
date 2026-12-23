@@ -224,6 +224,29 @@ class SwitcherUserService : ISwitcherService.Stub {
         return null
     }
 
+    override fun getTaskSnapshotBuffer(taskId: Int): HardwareBuffer? {
+        if (taskId <= 0) {
+            snapshotMisses.incrementAndGet()
+            return null
+        }
+        val snapshot = fetchTaskSnapshotObject(taskId)
+        if (snapshot == null) {
+            snapshotMisses.incrementAndGet()
+            return null
+        }
+        val hb = extractHardwareBuffer(snapshot)
+        if (hb == null || hb.isClosed || hb.width <= 0 || hb.height <= 0) {
+            try {
+                hb?.close()
+            } catch (_: Throwable) {
+            }
+            snapshotMisses.incrementAndGet()
+            return null
+        }
+        snapshotHits.incrementAndGet()
+        return hb
+    }
+
     override fun switchToApp(
         taskId: Int,
         componentName: String?,
@@ -537,8 +560,8 @@ class SwitcherUserService : ISwitcherService.Stub {
     // -------------------------------------------------------------------------
 
     @SuppressLint("PrivateApi", "BlockedPrivateApi")
-    private fun fetchTaskSnapshotObject(taskId: Int): Any? {
-        // 1. Primary: getTaskSnapshot overloads
+    private fun fetchTaskSnapshotObject(taskId: Int, allowTakeFallback: Boolean = true): Any? {
+        // 1. Primary: getTaskSnapshot overloads (Android 11–16)
         for ((svc, method) in getTaskSnapshotMethods) {
             val p = method.parameterTypes
             val attempts: List<Array<Any?>> = when {
@@ -548,7 +571,8 @@ class SwitcherUserService : ISwitcherService.Stub {
                     p[2] == Boolean::class.javaPrimitiveType -> listOf(
                     arrayOf(taskId, false, false), // cached full-res (fastest)
                     arrayOf(taskId, false, true),  // takeSnapshotIfNeeded
-                    arrayOf(taskId, true, false)   // cached low-res fallback
+                    arrayOf(taskId, true, false),  // cached low-res
+                    arrayOf(taskId, true, true)    // low-res + takeSnapshotIfNeeded
                 )
 
                 p.size == 2 &&
@@ -583,7 +607,10 @@ class SwitcherUserService : ISwitcherService.Stub {
             }
         }
 
-        // 2. Secondary fallback: takeTaskSnapshot overloads
+        if (!allowTakeFallback) return null
+
+        // 2. Secondary fallback: takeTaskSnapshot overloads (handles both returning & void variants)
+        var invokedTakeVoid = false
         for ((svc, method) in takeTaskSnapshotMethods) {
             val p = method.parameterTypes
             val args: Array<Any?>? = when {
@@ -598,11 +625,18 @@ class SwitcherUserService : ISwitcherService.Stub {
                 try {
                     val snap = method.invoke(svc, *args)
                     if (snap != null) return snap
+                    if (method.returnType == Void.TYPE || method.returnType == Void::class.java) {
+                        invokedTakeVoid = true
+                    }
                 } catch (t: Throwable) {
                     val msg = t.cause?.message ?: t.message ?: t.javaClass.simpleName
                     lastSnapshotError = msg.take(80)
                 }
             }
+        }
+
+        if (invokedTakeVoid) {
+            return fetchTaskSnapshotObject(taskId, allowTakeFallback = false)
         }
 
         return null
@@ -621,6 +655,18 @@ class SwitcherUserService : ISwitcherService.Stub {
             val hb = method.invoke(snapshot)
             if (hb is HardwareBuffer) return hb
         } catch (_: Throwable) {
+        }
+        // Fallback: inspect private field mSnapshot on TaskSnapshot across HyperOS/Android versions
+        var cls: Class<*>? = snapshot.javaClass
+        while (cls != null && cls != Any::class.java) {
+            try {
+                val field = cls.getDeclaredField("mSnapshot")
+                field.isAccessible = true
+                val value = field.get(snapshot)
+                if (value is HardwareBuffer) return value
+            } catch (_: Throwable) {
+            }
+            cls = cls.superclass
         }
         return null
     }
@@ -660,7 +706,10 @@ class SwitcherUserService : ISwitcherService.Stub {
         var scaled: Bitmap? = null
         return try {
             if (hb.isClosed || hb.width <= 0 || hb.height <= 0) return null
-            hwBitmap = Bitmap.wrapHardwareBuffer(hb, colorSpace) ?: return null
+            hwBitmap = Bitmap.wrapHardwareBuffer(hb, colorSpace)
+                ?: (if (colorSpace != null) Bitmap.wrapHardwareBuffer(hb, null) else null)
+                ?: Bitmap.wrapHardwareBuffer(hb, ColorSpace.get(ColorSpace.Named.SRGB))
+                ?: return null
             swBitmap = hwBitmap.copy(Bitmap.Config.RGB_565, false)
                 ?: hwBitmap.copy(Bitmap.Config.ARGB_8888, false)
                 ?: return null

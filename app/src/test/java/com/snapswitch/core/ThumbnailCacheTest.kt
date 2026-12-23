@@ -10,6 +10,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import java.nio.file.Files
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
@@ -83,5 +84,32 @@ class ThumbnailCacheTest {
         assertNotNull(cache.get(10, "com.app.keep"))
         assertNull(cache.get(20, "com.app.close"))
         assertNull(cache.getSource(20, "com.app.close"))
+    }
+
+    @Test
+    fun persistsToDiskReloadsIntoFreshCacheAndCleansUpOnRemove() {
+        val dir = Files.createTempDirectory("snapswitch-thumbs-test").toFile()
+        try {
+            val cache1 = ThumbnailCache(maxEntries = 8)
+            cache1.attachDiskCache(dir)
+            val bmp = Bitmap.createBitmap(24, 16, Bitmap.Config.RGB_565)
+            cache1.persistToDisk("com.example.chrome", bmp)
+
+            val expectedFile = dir.resolve("com.example.chrome.jpg")
+            assertTrue("Persisted thumbnail file must exist", expectedFile.isFile)
+
+            // Reload into a brand-new ThumbnailCache instance (simulates app restart/update)
+            val cache2 = ThumbnailCache(maxEntries = 8)
+            cache2.attachDiskCache(dir)
+            val reloaded = cache2.loadFromDiskIfPresent(55, "com.example.chrome")
+            assertNotNull("Expected reloaded thumbnail from disk", reloaded)
+            assertEquals(1, cache2.size())
+
+            // Removing deletes both RAM and disk copy
+            cache2.remove("com.example.chrome")
+            assertFalse("Disk file must be deleted on remove()", expectedFile.exists())
+        } finally {
+            dir.deleteRecursively()
+        }
     }
 }
