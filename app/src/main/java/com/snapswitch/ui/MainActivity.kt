@@ -31,10 +31,12 @@ import android.widget.TextView
 import android.widget.Toast
 import com.snapswitch.BuildConfig
 import com.snapswitch.SnapSwitchApp
+import com.snapswitch.core.AppUpdater
 import com.snapswitch.core.SnapSwitchPrefs
 import com.snapswitch.core.TriggerKey
 import com.snapswitch.service.SnapSwitchAccessibilityService
 import com.snapswitch.shizuku.ShizukuBridge
+import java.io.File
 import kotlin.math.roundToInt
 
 /**
@@ -48,6 +50,13 @@ class MainActivity : Activity() {
     private lateinit var a11yStatusBadge: TextView
     private lateinit var shizukuStatusBadge: TextView
     private lateinit var shizukuActionBtn: TextView
+    private lateinit var updateStatusBadge: TextView
+    private lateinit var updateSubtitleView: TextView
+    private lateinit var updateActionBtn: TextView
+
+    private var availableRelease: AppUpdater.ReleaseInfo? = null
+    private var downloadedApkFile: File? = null
+    private var isUpdateBusy: Boolean = false
 
     private val triggerOptionViews = LinkedHashMap<TriggerKey, TextView>()
     private val maxAppsOptionViews = LinkedHashMap<Int, TextView>()
@@ -90,6 +99,7 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         density = resources.displayMetrics.density
         prefs = SnapSwitchPrefs(this)
+        AppUpdater.cleanupStaleApks(this)
 
         val root = buildContentView()
         rootContentView = root
@@ -493,6 +503,21 @@ class MainActivity : Activity() {
                 onClick = { openAppInfoSettings() }
             )
         )
+        card.addView(createDivider())
+
+        // Row 4: In-App Update from GitHub Releases
+        updateStatusBadge = createStatusBadge()
+        styleStatusBadge(updateStatusBadge, "v${BuildConfig.VERSION_NAME}", ok = true)
+        val (updateRow, updateBtn, updateSub) = createActionRowWithRefs(
+            title = "App Update",
+            subtitle = "Check GitHub Releases & install updates in-app",
+            badge = updateStatusBadge,
+            buttonText = "Check",
+            onClick = { handleUpdateAction() }
+        )
+        updateActionBtn = updateBtn
+        updateSubtitleView = updateSub
+        card.addView(updateRow)
 
         return card
     }
@@ -715,6 +740,14 @@ class MainActivity : Activity() {
         if (::keyMonitorText.isInitialized && sleepingForNoKb) {
             keyMonitorText.text = "Standby mode: connect a hardware keyboard to activate SnapSwitch"
         }
+
+        if (::updateSubtitleView.isInitialized && !isUpdateBusy) {
+            val readyApk = downloadedApkFile
+            if (readyApk != null && readyApk.isFile && packageManager.canRequestPackageInstalls()) {
+                updateSubtitleView.text = "Ready to install ${availableRelease?.tagName.orEmpty()} — tap Install".trim()
+                updateActionBtn.text = "Install"
+            }
+        }
     }
 
     private fun syncControlsFromPrefs() {
@@ -774,6 +807,115 @@ class MainActivity : Activity() {
             }
         }
         refreshStatusIndicators()
+    }
+
+    private fun handleUpdateAction() {
+        if (isUpdateBusy) return
+
+        val readyApk = downloadedApkFile
+        if (readyApk != null && readyApk.isFile) {
+            launchApkInstaller(readyApk)
+            return
+        }
+
+        val pendingRelease = availableRelease
+        if (pendingRelease != null) {
+            startUpdateDownload(pendingRelease)
+            return
+        }
+
+        isUpdateBusy = true
+        updateActionBtn.text = "Checking..."
+        styleStatusBadge(updateStatusBadge, "CHECKING", ok = true)
+        updateSubtitleView.text = "Querying GitHub Releases..."
+
+        Thread {
+            val result = AppUpdater.fetchLatestRelease()
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                isUpdateBusy = false
+                result.onSuccess { release ->
+                    if (AppUpdater.isNewerVersion(release.versionName, BuildConfig.VERSION_NAME)) {
+                        availableRelease = release
+                        val kb = (release.sizeBytes / 1024L).coerceAtLeast(1L)
+                        styleStatusBadge(updateStatusBadge, "${release.tagName} NEW", ok = false)
+                        updateSubtitleView.text = "${release.assetName} ($kb KB) — tap Update to install"
+                        updateActionBtn.text = "Update"
+                    } else {
+                        availableRelease = null
+                        styleStatusBadge(updateStatusBadge, "UP TO DATE", ok = true)
+                        updateSubtitleView.text = "Already on latest (${release.tagName})"
+                        updateActionBtn.text = "Check"
+                    }
+                }.onFailure { err ->
+                    styleStatusBadge(updateStatusBadge, "CHECK FAILED", ok = false)
+                    updateSubtitleView.text = err.message ?: "Could not reach GitHub Releases"
+                    updateActionBtn.text = "Retry"
+                }
+            }
+        }.apply {
+            isDaemon = true
+            name = "SnapSwitch-UpdateCheck"
+            start()
+        }
+    }
+
+    private fun startUpdateDownload(release: AppUpdater.ReleaseInfo) {
+        isUpdateBusy = true
+        updateActionBtn.text = "0%"
+        styleStatusBadge(updateStatusBadge, "DOWNLOADING", ok = true)
+        updateSubtitleView.text = "Downloading ${release.assetName}..."
+
+        val appCtx = applicationContext
+        Thread {
+            val result = AppUpdater.downloadApk(appCtx, release) { pct ->
+                runOnUiThread {
+                    if (!isFinishing && !isDestroyed && isUpdateBusy) {
+                        updateActionBtn.text = "$pct%"
+                    }
+                }
+            }
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                isUpdateBusy = false
+                result.onSuccess { apkFile ->
+                    downloadedApkFile = apkFile
+                    styleStatusBadge(updateStatusBadge, "READY", ok = true)
+                    updateSubtitleView.text = "Downloaded ${release.tagName} — tap Install"
+                    updateActionBtn.text = "Install"
+                    launchApkInstaller(apkFile)
+                }.onFailure { err ->
+                    styleStatusBadge(updateStatusBadge, "FAILED", ok = false)
+                    updateSubtitleView.text = err.message ?: "Download failed"
+                    updateActionBtn.text = "Retry"
+                }
+            }
+        }.apply {
+            isDaemon = true
+            name = "SnapSwitch-UpdateDL"
+            start()
+        }
+    }
+
+    private fun launchApkInstaller(apkFile: File) {
+        try {
+            if (!packageManager.canRequestPackageInstalls()) {
+                Toast.makeText(
+                    this,
+                    "Allow SnapSwitch to install updates, then tap Install",
+                    Toast.LENGTH_LONG
+                ).show()
+                val settingsIntent = Intent(
+                    Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                    Uri.parse("package:$packageName")
+                )
+                startActivity(settingsIntent)
+                return
+            }
+            startActivity(AppUpdater.buildInstallIntent(this, apkFile))
+        } catch (t: Throwable) {
+            Toast.makeText(this, "Could not launch installer: ${t.message}", Toast.LENGTH_SHORT).show()
+        }
     }
 
     private fun openAppInfoSettings() {
@@ -854,6 +996,17 @@ class MainActivity : Activity() {
         buttonText: String,
         onClick: () -> Unit
     ): Pair<View, TextView> {
+        val (row, btn, _) = createActionRowWithRefs(title, subtitle, badge, buttonText, onClick)
+        return row to btn
+    }
+
+    private fun createActionRowWithRefs(
+        title: String,
+        subtitle: String,
+        badge: TextView?,
+        buttonText: String,
+        onClick: () -> Unit
+    ): Triple<View, TextView, TextView> {
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -888,17 +1041,16 @@ class MainActivity : Activity() {
         }
         textCol.addView(titleRow)
 
-        textCol.addView(
-            TextView(this).apply {
-                text = subtitle
-                setTextColor(COLOR_TEXT_SECONDARY)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                layoutParams = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT
-                ).apply { topMargin = dp(3) }
-            }
-        )
+        val subtitleView = TextView(this).apply {
+            text = subtitle
+            setTextColor(COLOR_TEXT_SECONDARY)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(3) }
+        }
+        textCol.addView(subtitleView)
 
         val btn = TextView(this).apply {
             text = buttonText
@@ -921,7 +1073,7 @@ class MainActivity : Activity() {
 
         row.addView(textCol)
         row.addView(btn)
-        return row to btn
+        return Triple(row, btn, subtitleView)
     }
 
     private fun createToggleRow(title: String, subtitle: String, toggle: Switch): View {
