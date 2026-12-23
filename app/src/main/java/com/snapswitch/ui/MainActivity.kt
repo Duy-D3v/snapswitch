@@ -5,9 +5,11 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.RippleDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -264,13 +266,14 @@ class MainActivity : Activity() {
         }
         contentColumn.addView(keyMonitorText)
 
-        // Subtle footer hint for Key Mapper coexistence
+        // Subtle footer hint for Windows shortcuts & Key Mapper coexistence
         contentColumn.addView(
             TextView(this).apply {
-                text = "Key Mapper compatible: Alt+C/T/G/E/Y/F4 pass through untouched. Disable any conflicting Alt+Tab rule in Key Mapper."
+                text = "Shortcuts: Alt+Tab quick-tap / hold  •  ↑↓←→ arrows  •  Hover / scroll wheel  •  × / Delete / middle-click close  •  Esc cancel\n" +
+                    "Key Mapper compatible: Alt+C/T/G/E/Y/F4 pass through untouched."
                 setTextColor(COLOR_TEXT_MUTED)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                setLineSpacing(dp(3).toFloat(), 1f)
+                setLineSpacing(dp(4).toFloat(), 1f)
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT
@@ -585,11 +588,15 @@ class MainActivity : Activity() {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
             typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
             setPadding(dp(20), dp(14), dp(20), dp(14))
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.RECTANGLE
-                cornerRadius = dp(14).toFloat()
-                setColor(Color.WHITE)
-            }
+            minHeight = dp(48)
+            background = withRipple(
+                GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = dp(14).toFloat()
+                    setColor(Color.WHITE)
+                },
+                rippleColor = 0x260E1014
+            )
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
@@ -834,16 +841,20 @@ class MainActivity : Activity() {
 
         val btn = TextView(this).apply {
             text = buttonText
+            gravity = Gravity.CENTER
             setTextColor(COLOR_TEXT_PRIMARY)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-            setPadding(dp(12), dp(8), dp(12), dp(8))
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.RECTANGLE
-                cornerRadius = dp(10).toFloat()
-                setColor(COLOR_BUTTON_BG)
-                setStroke(dp(1), COLOR_CARD_BORDER)
-            }
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+            minHeight = dp(44)
+            background = withRipple(
+                GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = dp(10).toFloat()
+                    setColor(COLOR_BUTTON_BG)
+                    setStroke(dp(1), COLOR_CARD_BORDER)
+                }
+            )
             setOnClickListener { onClick() }
         }
 
@@ -941,32 +952,59 @@ class MainActivity : Activity() {
     private fun styleStatusBadge(badge: TextView, text: String, ok: Boolean) {
         badge.text = text
         badge.setTextColor(if (ok) COLOR_OK_TEXT else COLOR_WARN_TEXT)
-        badge.background = GradientDrawable().apply {
-            shape = GradientDrawable.RECTANGLE
-            cornerRadius = dp(6).toFloat()
-            setColor(if (ok) COLOR_OK_BG else COLOR_WARN_BG)
+        val existing = badge.background as? GradientDrawable
+        if (existing != null) {
+            existing.setColor(if (ok) COLOR_OK_BG else COLOR_WARN_BG)
+        } else {
+            badge.background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(6).toFloat()
+                setColor(if (ok) COLOR_OK_BG else COLOR_WARN_BG)
+            }
         }
     }
 
     private fun createSegmentPill(label: String, onClick: () -> Unit): TextView {
+        val bg = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(10).toFloat()
+            setColor(COLOR_BUTTON_BG)
+            setStroke(dp(1), COLOR_CARD_BORDER)
+        }
         return TextView(this).apply {
             text = label
             gravity = Gravity.CENTER
+            minHeight = dp(44)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
             setPadding(dp(10), dp(10), dp(10), dp(10))
+            background = withRipple(bg)
             setOnClickListener { onClick() }
         }
     }
 
     private fun styleSegmentPill(view: TextView, selected: Boolean) {
         view.setTextColor(if (selected) COLOR_BG else COLOR_TEXT_SECONDARY)
-        view.background = GradientDrawable().apply {
-            shape = GradientDrawable.RECTANGLE
-            cornerRadius = dp(10).toFloat()
-            setColor(if (selected) Color.WHITE else COLOR_BUTTON_BG)
-            if (!selected) setStroke(dp(1), COLOR_CARD_BORDER)
+        val ripple = view.background as? RippleDrawable
+        val content = (ripple?.getDrawable(0) as? GradientDrawable)
+            ?: (view.background as? GradientDrawable)
+        if (content != null) {
+            content.setColor(if (selected) Color.WHITE else COLOR_BUTTON_BG)
+            content.setStroke(if (selected) 0 else dp(1), COLOR_CARD_BORDER)
+            ripple?.setColor(ColorStateList.valueOf(if (selected) 0x260E1014 else 0x33FFFFFF))
+        } else {
+            val bg = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(10).toFloat()
+                setColor(if (selected) Color.WHITE else COLOR_BUTTON_BG)
+                if (!selected) setStroke(dp(1), COLOR_CARD_BORDER)
+            }
+            view.background = withRipple(bg, if (selected) 0x260E1014 else 0x33FFFFFF)
         }
+    }
+
+    private fun withRipple(content: GradientDrawable, rippleColor: Int = 0x33FFFFFF): RippleDrawable {
+        return RippleDrawable(ColorStateList.valueOf(rippleColor), content, content)
     }
 
     private fun dp(value: Int): Int = (value * density).roundToInt()

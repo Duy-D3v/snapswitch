@@ -228,4 +228,17 @@ class CycleStateMachineTest {
         sm.onExternalDismiss()
         assertFalse(sm.onKeyEvent(ACTION_DOWN, KEYCODE_FORWARD_DEL).consumed)
     }
+
+    @Test
+    fun quickTapAltTabCommitsPreviousAppImmediately() {
+        val sm = CycleStateMachine(KEYCODE_TAB)
+        sm.onKeyEvent(ACTION_DOWN, KEYCODE_ALT_LEFT)
+        val open = sm.onKeyEvent(ACTION_DOWN, KEYCODE_TAB) { 5 }
+        assertEquals(Action.OpenHud(1), open.action)
+        sm.onKeyEvent(ACTION_UP, KEYCODE_TAB)
+        val release = sm.onKeyEvent(ACTION_UP, KEYCODE_ALT_LEFT)
+        assertTrue(release.consumed)
+        assertEquals(Action.CommitSelection(1), release.action)
+        assertFalse(sm.isHudVisible)
+    }
 }

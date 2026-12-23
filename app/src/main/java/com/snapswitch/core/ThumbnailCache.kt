@@ -46,6 +46,7 @@ class ThumbnailCache(val maxEntries: Int = MAX_ENTRIES) {
 
     private val taskIdToPackage = ConcurrentHashMap<Int, String>()
     private val entryMeta = ConcurrentHashMap<String, EntryMeta>()
+    private val lastDiskPersistAt = ConcurrentHashMap<String, Long>()
 
     @Volatile
     private var diskCacheDir: File? = null
@@ -59,10 +60,15 @@ class ThumbnailCache(val maxEntries: Int = MAX_ENTRIES) {
         }
     }
 
-    fun persistToDisk(packageName: String, bitmap: Bitmap) {
+    fun persistToDisk(packageName: String, bitmap: Bitmap, force: Boolean = false) {
         val dir = diskCacheDir ?: return
         if (packageName.isBlank() || bitmap.isRecycled) return
         val file = diskFileFor(dir, packageName)
+        val now = SystemClock.elapsedRealtime()
+        if (!force && file.isFile) {
+            val prev = lastDiskPersistAt[packageName] ?: 0L
+            if (prev > 0L && (now - prev) < DISK_PERSIST_MIN_INTERVAL_MS) return
+        }
         val tmpFile = File(dir, "${file.name}.tmp")
         try {
             FileOutputStream(tmpFile).use { out ->
@@ -77,6 +83,7 @@ class ThumbnailCache(val maxEntries: Int = MAX_ENTRIES) {
                 tmpFile.copyTo(file, overwrite = true)
                 tmpFile.delete()
             }
+            lastDiskPersistAt[packageName] = now
         } catch (_: Throwable) {
             try {
                 tmpFile.delete()
@@ -191,6 +198,7 @@ class ThumbnailCache(val maxEntries: Int = MAX_ENTRIES) {
         if (packageName.isBlank()) return
         cache.remove(packageName)
         entryMeta.remove(packageName)
+        lastDiskPersistAt.remove(packageName)
         taskIdToPackage.entries.removeIf { (_, pkg) -> pkg == packageName }
         deleteDiskFile(packageName)
     }
@@ -206,6 +214,7 @@ class ThumbnailCache(val maxEntries: Int = MAX_ENTRIES) {
             }
         }
         entryMeta.keys.retainAll(activePackages)
+        lastDiskPersistAt.keys.retainAll(activePackages)
         taskIdToPackage.entries.removeIf { (_, pkg) -> pkg !in activePackages }
         val dir = diskCacheDir
         if (dir != null && dir.isDirectory) {
@@ -234,6 +243,7 @@ class ThumbnailCache(val maxEntries: Int = MAX_ENTRIES) {
     fun evictAll() {
         taskIdToPackage.clear()
         entryMeta.clear()
+        lastDiskPersistAt.clear()
         cache.evictAll()
         val dir = diskCacheDir
         if (dir != null && dir.isDirectory) {
@@ -261,6 +271,8 @@ class ThumbnailCache(val maxEntries: Int = MAX_ENTRIES) {
         const val MAX_WIDTH = 480
         const val MAX_HEIGHT = 300
         private const val DISK_JPEG_QUALITY = 78
+        const val DISK_PERSIST_MIN_INTERVAL_MS = 10_000L
+        private val THUMB_PAINT = Paint(Paint.FILTER_BITMAP_FLAG or Paint.DITHER_FLAG)
 
         private const val DEFAULT_TINT_TOP = 0xFF232834.toInt()
         private const val DEFAULT_TINT_BOTTOM = 0xFF151820.toInt()
@@ -373,8 +385,7 @@ class ThumbnailCache(val maxEntries: Int = MAX_ENTRIES) {
                 tempBmp.copyPixelsFromBuffer(plane.buffer)
                 val output = Bitmap.createBitmap(dstW, dstH, Bitmap.Config.RGB_565)
                 val canvas = Canvas(output)
-                val paint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.DITHER_FLAG)
-                canvas.drawBitmap(tempBmp, Rect(0, 0, dstW, dstH), Rect(0, 0, dstW, dstH), paint)
+                canvas.drawBitmap(tempBmp, Rect(0, 0, dstW, dstH), Rect(0, 0, dstW, dstH), THUMB_PAINT)
                 output
             } catch (_: Throwable) {
                 null
@@ -411,12 +422,11 @@ class ThumbnailCache(val maxEntries: Int = MAX_ENTRIES) {
 
             val output = Bitmap.createBitmap(dstW, dstH, Bitmap.Config.RGB_565)
             val canvas = Canvas(output)
-            val paint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.DITHER_FLAG)
             canvas.drawBitmap(
                 source,
                 Rect(0, 0, srcW, srcH),
                 Rect(0, 0, dstW, dstH),
-                paint
+                THUMB_PAINT
             )
             return output
         }

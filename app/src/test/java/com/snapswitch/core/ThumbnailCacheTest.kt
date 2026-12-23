@@ -108,6 +108,14 @@ class ThumbnailCacheTest {
             // Removing deletes both RAM and disk copy
             cache2.remove("com.example.chrome")
             assertFalse("Disk file must be deleted on remove()", expectedFile.exists())
+
+            // Re-persisting right after remove writes cleanly again (throttle cleared on remove)
+            cache2.persistToDisk("com.example.chrome", bmp)
+            assertTrue("Disk file must be recreated after remove()", expectedFile.isFile)
+            val firstMod = expectedFile.lastModified()
+            // Immediate second non-forced persist is throttled (no unnecessary flash write)
+            cache2.persistToDisk("com.example.chrome", bmp, force = false)
+            assertEquals(firstMod, expectedFile.lastModified())
         } finally {
             dir.deleteRecursively()
         }

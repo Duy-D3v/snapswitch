@@ -185,7 +185,9 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
             try {
                 val fresh = fetchRecentsBlocking(prefs.maxApps)
                 warmRecentsCache = fresh
-                thumbnailCache.retainPackages(fresh.mapTo(HashSet(fresh.size * 2)) { it.packageName })
+                if (fresh.isNotEmpty() || ShizukuBridge.getStatus() == ShizukuBridge.Status.CONNECTED) {
+                    thumbnailCache.retainPackages(fresh.mapTo(HashSet(fresh.size * 2)) { it.packageName })
+                }
                 updatePerfTelemetry(switchMs = null, mode = null, recentsCount = fresh.size)
                 if (fresh.isNotEmpty() &&
                     prefs.thumbnailsEnabled &&
@@ -290,6 +292,7 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
             it.onPageNavigated = { targetIndex -> handlePageNavigated(targetIndex) }
             it.onCardHovered = { targetIndex -> handleCardHover(targetIndex) }
             it.onCardCloseClicked = { targetIndex -> handleCardClose(targetIndex) }
+            it.onWheelScroll = { delta -> handleWheelScroll(delta) }
         }
         hudController.attach()
 
@@ -734,6 +737,17 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
         hudController.updateSelectionFromHover(index)
     }
 
+    private fun handleWheelScroll(delta: Int) {
+        val count = activeTasks.size
+        if (!hudController.isVisible() || count <= 1 || delta == 0) return
+        val base = if (stateMachine.selectedIndex in 0 until count) stateMachine.selectedIndex else 0
+        val next = (base + delta + count) % count
+        if (stateMachine.isHudVisible) {
+            stateMachine.setSelectedIndex(next)
+        }
+        hudController.updateSelection(next)
+    }
+
     private fun handleCardClose(index: Int) {
         if (!hudController.isVisible() || index !in activeTasks.indices) return
         val task = activeTasks[index]
@@ -812,7 +826,9 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
             try {
                 val fresh = fetchRecentsBlocking(prefs.maxApps)
                 warmRecentsCache = fresh
-                thumbnailCache.retainPackages(fresh.mapTo(HashSet(fresh.size * 2)) { it.packageName })
+                if (fresh.isNotEmpty() || ShizukuBridge.getStatus() == ShizukuBridge.Status.CONNECTED) {
+                    thumbnailCache.retainPackages(fresh.mapTo(HashSet(fresh.size * 2)) { it.packageName })
+                }
                 updatePerfTelemetry(switchMs = null, mode = null, recentsCount = fresh.size)
                 mainHandler.post {
                     if (hudSessionId.get() != sessionId) return@post
@@ -1021,6 +1037,7 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
 
                 // Pass 2: fetch fresh system TaskSnapshot without duplicate reflection IPC
                 var fetched = 0
+                val toPersist = ArrayList<Pair<String, android.graphics.Bitmap>>(ordered.size)
                 for (task in ordered) {
                     if (!prefs.thumbnailsEnabled) break
                     if (requireVisibleHud && hudSessionId.get() != sessionId) break
@@ -1050,7 +1067,7 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
                         bitmap = finalBmp,
                         source = ThumbnailCache.ThumbSource.SNAPSHOT
                     )
-                    thumbnailCache.persistToDisk(task.packageName, finalBmp)
+                    toPersist.add(task.packageName to finalBmp)
                     fetched++
 
                     mainHandler.post {
@@ -1062,6 +1079,11 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
                             )
                         }
                     }
+                }
+
+                // Pass 3: persist updated snapshots to disk AFTER all cards are pushed to UI
+                for ((pkg, bmp) in toPersist) {
+                    thumbnailCache.persistToDisk(pkg, bmp)
                 }
 
                 if (logHitRate) {
@@ -1312,7 +1334,7 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
         private const val SCREENSHOT_RETRY_DELAY_MS = 1100L
         private const val RECENTS_WARMUP_DEBOUNCE_MS = 100L
         private const val HUD_REVEAL_DELAY_MS = 65L
-        private const val SNAPSHOT_FRESHNESS_MS = 1500L
+        private const val SNAPSHOT_FRESHNESS_MS = 4000L
         private const val WARMUP_SNAPSHOT_COUNT = 12
         private const val LAUNCHABLE_CACHE_TTL_MS = 30_000L
 

@@ -3,12 +3,14 @@ package com.snapswitch.service
 import android.animation.ObjectAnimator
 import android.annotation.SuppressLint
 import android.content.Context
+import android.content.res.ColorStateList
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Outline
 import android.graphics.PixelFormat
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.RippleDrawable
 import android.os.Build
 import android.text.TextUtils
 import android.util.TypedValue
@@ -91,10 +93,14 @@ class HudOverlayController(
     private val hoverMoveSlopPx: Float = dp(4).toFloat()
     private var lastLayoutKey: String = ""
     private var lastBoundPackages: List<String> = emptyList()
+    private var lastRenderedPage: Int = -1
+    private var lastRenderedBadgeIdx: Int = -1
+    private var lastRenderedBadgeCount: Int = -1
 
     var onPageNavigated: ((Int) -> Unit)? = null
     var onCardHovered: ((Int) -> Unit)? = null
     var onCardCloseClicked: ((Int) -> Unit)? = null
+    var onWheelScroll: ((Int) -> Unit)? = null
 
     private class PageSlot(
         val root: LinearLayout,
@@ -152,6 +158,7 @@ class HudOverlayController(
             }
             visibility = View.GONE
             setOnHoverListener { _, event -> handlePointerHover(event, cardIndex = -1) }
+            setOnGenericMotionListener { _, event -> handleWheelMotion(event) }
         }
 
         panelColumn = LinearLayout(context).apply {
@@ -223,6 +230,7 @@ class HudOverlayController(
             isHorizontalScrollBarEnabled = false
             overScrollMode = View.OVER_SCROLL_NEVER
             isFillViewport = false
+            setOnGenericMotionListener { _, event -> handleWheelMotion(event) }
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
@@ -427,6 +435,9 @@ class HudOverlayController(
                         slot.thumbView.setImageDrawable(null)
                         slot.thumbView.alpha = UNSELECTED_THUMB_ALPHA
                         slot.thumbView.visibility = View.GONE
+                        if (slot.fallbackIconView.drawable == null) {
+                            slot.fallbackIconView.setImageDrawable(metadataCache.get(task.packageName).icon)
+                        }
                         slot.fallbackIconView.visibility = View.VISIBLE
                     }
                 }
@@ -435,6 +446,9 @@ class HudOverlayController(
             forceFullSelection = true
             lastLayoutKey = layoutKey
             lastBoundPackages = pkgOrder
+            lastRenderedPage = -1
+            lastRenderedBadgeIdx = -1
+            lastRenderedBadgeCount = -1
 
             // Detach cards from previous rows before re-distributing into page grids
             for (pageSlot in pageSlots) {
@@ -744,7 +758,14 @@ class HudOverlayController(
     private fun updatePaginationChrome(selectedIndex: Int, activePage: Int) {
         if (currentTotalPages <= 1) return
         val displayIdx = (selectedIndex + 1).coerceIn(1, activeCount)
-        pageBadgeView.text = "$displayIdx / $activeCount"
+        if (displayIdx != lastRenderedBadgeIdx || activeCount != lastRenderedBadgeCount) {
+            lastRenderedBadgeIdx = displayIdx
+            lastRenderedBadgeCount = activeCount
+            pageBadgeView.text = "$displayIdx / $activeCount"
+        }
+
+        if (activePage == lastRenderedPage) return
+        lastRenderedPage = activePage
 
         leftChevron.alpha = if (activePage > 0) 0.92f else 0.25f
         leftChevron.isEnabled = activePage > 0
@@ -843,6 +864,21 @@ class HudOverlayController(
     private fun cancelPageScrollAnimation() {
         pageScrollAnimator?.cancel()
         pageScrollAnimator = null
+    }
+
+    private fun handleWheelMotion(event: MotionEvent): Boolean {
+        if (!visible || activeCount <= 1) return false
+        if (event.actionMasked != MotionEvent.ACTION_SCROLL) return false
+        val vScroll = event.getAxisValue(MotionEvent.AXIS_VSCROLL)
+        val hScroll = event.getAxisValue(MotionEvent.AXIS_HSCROLL)
+        val delta = when {
+            vScroll < 0f || hScroll > 0f -> +1
+            vScroll > 0f || hScroll < 0f -> -1
+            else -> 0
+        }
+        if (delta == 0) return false
+        onWheelScroll?.invoke(delta)
+        return true
     }
 
     private fun handlePointerHover(event: MotionEvent, cardIndex: Int): Boolean {
@@ -977,6 +1013,11 @@ class HudOverlayController(
     }
 
     private fun createChevronButton(glyph: String, onClick: () -> Unit): TextView {
+        val rippleMask = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(10).toFloat()
+            setColor(Color.WHITE)
+        }
         return TextView(context).apply {
             text = glyph
             gravity = Gravity.CENTER
@@ -984,6 +1025,7 @@ class HudOverlayController(
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 26f)
             typeface = Typeface.create("sans-serif-light", Typeface.NORMAL)
             includeFontPadding = false
+            background = RippleDrawable(ColorStateList.valueOf(0x33FFFFFF), null, rippleMask)
             isClickable = true
             isFocusable = false
             setOnClickListener { onClick() }
@@ -1047,7 +1089,6 @@ class HudOverlayController(
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
             visibility = View.GONE
-            setOnHoverListener { _, event -> handlePointerHover(event, cardIndex = -1) }
         }
 
         val fallbackIconView = ImageView(context).apply {
