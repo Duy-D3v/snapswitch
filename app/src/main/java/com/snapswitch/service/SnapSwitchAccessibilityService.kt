@@ -141,6 +141,9 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
     var isActiveForKeyboard: Boolean = false
         private set
 
+    @Volatile
+    private var powerStateListener: (() -> Unit)? = null
+
     private var inputManager: InputManager? = null
     private var inputListenerRegistered: Boolean = false
     private var lastPowerActiveState: Boolean? = null
@@ -267,6 +270,14 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
     fun setKeyDebugListener(listener: ((String) -> Unit)?) {
         keyDebugListener = listener
         listener?.invoke("$lastPerfSummary\nKey: $lastKeySummary")
+    }
+
+    fun setPowerStateListener(listener: (() -> Unit)?) {
+        powerStateListener = listener
+    }
+
+    fun refreshKeyboardPowerStateNow() {
+        mainHandler.post { updateKeyboardPowerState(reason = "manual_refresh") }
     }
 
     fun ensureShizukuBound() {
@@ -402,6 +413,10 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
             connectedKeyboardName = kbName
             val shouldBeActive = !prefs.keyboardOnlyMode || kbName != null
             isActiveForKeyboard = shouldBeActive
+            val listener = powerStateListener
+            if (listener != null) {
+                mainHandler.post { listener.invoke() }
+            }
             if (shouldBeActive == lastPowerActiveState) return
             lastPowerActiveState = shouldBeActive
 
@@ -689,6 +704,7 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
         ShizukuBridge.unbind()
         KeepAliveService.stop(this)
         keyDebugListener = null
+        powerStateListener = null
         if (receiverRegistered) {
             try {
                 unregisterReceiver(verifyReceiver)

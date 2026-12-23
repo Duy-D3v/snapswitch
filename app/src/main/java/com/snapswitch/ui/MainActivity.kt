@@ -32,6 +32,7 @@ import android.widget.Toast
 import com.snapswitch.BuildConfig
 import com.snapswitch.SnapSwitchApp
 import com.snapswitch.core.AppUpdater
+import com.snapswitch.core.HardwareKeyboardDetector
 import com.snapswitch.core.SnapSwitchPrefs
 import com.snapswitch.core.TriggerKey
 import com.snapswitch.service.SnapSwitchAccessibilityService
@@ -47,6 +48,10 @@ class MainActivity : Activity() {
     private lateinit var prefs: SnapSwitchPrefs
     private var density: Float = 1f
 
+    private lateinit var keyboardStatusBadge: TextView
+    private lateinit var keyboardSubtitleView: TextView
+    private lateinit var engineStatusBadge: TextView
+    private lateinit var engineSubtitleView: TextView
     private lateinit var a11yStatusBadge: TextView
     private lateinit var shizukuStatusBadge: TextView
     private lateinit var shizukuActionBtn: TextView
@@ -74,9 +79,17 @@ class MainActivity : Activity() {
     private val uiHandler = Handler(Looper.getMainLooper())
 
     private val inputDeviceListener = object : InputManager.InputDeviceListener {
-        override fun onInputDeviceAdded(deviceId: Int) = refreshStatusIndicators()
-        override fun onInputDeviceRemoved(deviceId: Int) = refreshStatusIndicators()
-        override fun onInputDeviceChanged(deviceId: Int) = refreshStatusIndicators()
+        override fun onInputDeviceAdded(deviceId: Int) { uiHandler.post { refreshStatusIndicators() } }
+        override fun onInputDeviceRemoved(deviceId: Int) { uiHandler.post { refreshStatusIndicators() } }
+        override fun onInputDeviceChanged(deviceId: Int) { uiHandler.post { refreshStatusIndicators() } }
+    }
+
+    private val powerStateListener: () -> Unit = {
+        runOnUiThread {
+            if (!isFinishing && !isDestroyed && ::a11yStatusBadge.isInitialized) {
+                refreshStatusIndicators()
+            }
+        }
     }
 
     private val shizukuStatusListener: (ShizukuBridge.Status) -> Unit = {
@@ -141,6 +154,7 @@ class MainActivity : Activity() {
         syncControlsFromPrefs()
         val svc = SnapSwitchAccessibilityService.instance
         svc?.setKeyDebugListener(keyDebugListener)
+        svc?.setPowerStateListener(powerStateListener)
         if (!inputListenerRegistered) {
             try {
                 val im = getSystemService(Context.INPUT_SERVICE) as? InputManager
@@ -176,11 +190,14 @@ class MainActivity : Activity() {
             inputManager = null
         }
         SnapSwitchAccessibilityService.instance?.setKeyDebugListener(null)
+        SnapSwitchAccessibilityService.instance?.setPowerStateListener(null)
         super.onPause()
     }
 
     override fun onDestroy() {
         SnapSwitchAccessibilityService.instance?.setKeyDebugListener(null)
+        SnapSwitchAccessibilityService.instance?.setPowerStateListener(null)
+        uiHandler.removeCallbacksAndMessages(null)
         ShizukuBridge.removeStatusListener(shizukuStatusListener)
         systemBarsRunnable?.let { runnable ->
             try {
@@ -467,6 +484,33 @@ class MainActivity : Activity() {
     private fun buildStatusCard(): View {
         val card = createCardContainer()
 
+        // Row 0a: Hardware Keyboard
+        keyboardStatusBadge = createStatusBadge()
+        val (kbRow, _, kbSub) = createActionRowWithRefs(
+            title = "Hardware Keyboard",
+            subtitle = "Checking Bluetooth, USB, and Pogo keyboard...",
+            badge = keyboardStatusBadge,
+            buttonText = "Refresh",
+            onClick = {
+                SnapSwitchAccessibilityService.instance?.refreshKeyboardPowerStateNow()
+                refreshStatusIndicators()
+            }
+        )
+        keyboardSubtitleView = kbSub
+        card.addView(kbRow)
+        card.addView(createDivider())
+
+        // Row 0b: SnapSwitch Engine
+        engineStatusBadge = createStatusBadge()
+        val (engineRow, engineSub) = createStatusInfoRow(
+            title = "SnapSwitch Engine",
+            subtitle = "Checking service state...",
+            badge = engineStatusBadge
+        )
+        engineSubtitleView = engineSub
+        card.addView(engineRow)
+        card.addView(createDivider())
+
         // Row 1: Accessibility Service
         a11yStatusBadge = createStatusBadge()
         card.addView(
@@ -577,7 +621,7 @@ class MainActivity : Activity() {
         // 6. Hardware Keyboard Only (Battery Saver)
         keyboardOnlySwitch = createSwitch(prefs.keyboardOnlyMode) { checked ->
             prefs.setKeyboardOnlyMode(checked)
-            refreshStatusIndicators()
+            uiHandler.post { refreshStatusIndicators() }
         }
         card.addView(
             createToggleRow(
@@ -690,8 +734,37 @@ class MainActivity : Activity() {
     }
 
     private fun refreshStatusIndicators() {
+        if (isFinishing || isDestroyed || !::a11yStatusBadge.isInitialized) return
         val svc = SnapSwitchAccessibilityService.instance
-        val sleepingForNoKb = svc != null && prefs.keyboardOnlyMode && !svc.isActiveForKeyboard
+        val detectedKb = HardwareKeyboardDetector.findConnectedKeyboardName(this)
+        val runtime = HardwareKeyboardDetector.resolveRuntimeStatus(
+            serviceRunning = svc != null,
+            hasKeyFilter = svc?.hasKeyFilterCapability == true,
+            keyboardOnlyMode = prefs.keyboardOnlyMode,
+            isActiveForKeyboard = svc?.isActiveForKeyboard == true,
+            keyboardName = detectedKb ?: svc?.connectedKeyboardName
+        )
+        val sleepingForNoKb = runtime.engineState == HardwareKeyboardDetector.EngineState.STANDBY
+
+        if (::keyboardStatusBadge.isInitialized) {
+            styleStatusBadge(
+                keyboardStatusBadge,
+                runtime.keyboardBadge,
+                if (runtime.keyboardConnected) BadgeTone.OK else BadgeTone.WARN
+            )
+            keyboardSubtitleView.text = runtime.keyboardDetail
+        }
+
+        if (::engineStatusBadge.isInitialized) {
+            val engineTone = when (runtime.engineState) {
+                HardwareKeyboardDetector.EngineState.ACTIVE -> BadgeTone.OK
+                HardwareKeyboardDetector.EngineState.STANDBY -> BadgeTone.STANDBY
+                HardwareKeyboardDetector.EngineState.STOPPED -> BadgeTone.WARN
+            }
+            styleStatusBadge(engineStatusBadge, runtime.engineBadge, engineTone)
+            engineSubtitleView.text = runtime.engineDetail
+        }
+
         when {
             svc == null -> {
                 styleStatusBadge(a11yStatusBadge, text = "DISABLED", ok = false)
@@ -702,7 +775,7 @@ class MainActivity : Activity() {
             }
 
             sleepingForNoKb -> {
-                styleStatusBadge(a11yStatusBadge, text = "STANDBY • NO KB", ok = true)
+                styleStatusBadge(a11yStatusBadge, text = "STANDBY • NO KB", tone = BadgeTone.STANDBY)
             }
 
             else -> {
@@ -718,7 +791,7 @@ class MainActivity : Activity() {
 
             ShizukuBridge.Status.BINDING -> {
                 if (sleepingForNoKb) {
-                    styleStatusBadge(shizukuStatusBadge, "SLEEPING (NO KB)", ok = true)
+                    styleStatusBadge(shizukuStatusBadge, "SLEEPING (NO KB)", tone = BadgeTone.STANDBY)
                     shizukuActionBtn.text = "Standby"
                 } else {
                     styleStatusBadge(shizukuStatusBadge, "BINDING", ok = true)
@@ -737,8 +810,13 @@ class MainActivity : Activity() {
             }
         }
 
-        if (::keyMonitorText.isInitialized && sleepingForNoKb) {
-            keyMonitorText.text = "Standby mode: connect a hardware keyboard to activate SnapSwitch"
+        if (::keyMonitorText.isInitialized) {
+            if (sleepingForNoKb) {
+                keyMonitorText.text = STANDBY_MONITOR_TEXT
+            } else if (keyMonitorText.text == STANDBY_MONITOR_TEXT) {
+                keyMonitorText.text = svc?.let { "${it.lastPerfSummary}\nKey: ${it.lastKeySummary}" }
+                    ?: "Key Monitor: waiting for hardware key..."
+            }
         }
 
         if (::updateSubtitleView.isInitialized && !isUpdateBusy) {
@@ -1076,6 +1154,56 @@ class MainActivity : Activity() {
         return Triple(row, btn, subtitleView)
     }
 
+    private fun createStatusInfoRow(
+        title: String,
+        subtitle: String,
+        badge: TextView
+    ): Pair<View, TextView> {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        val textCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+
+        val titleRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+
+        titleRow.addView(
+            TextView(this).apply {
+                text = title
+                setTextColor(COLOR_TEXT_PRIMARY)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            }
+        )
+        titleRow.addView(badge)
+        textCol.addView(titleRow)
+
+        val subtitleView = TextView(this).apply {
+            text = subtitle
+            setTextColor(COLOR_TEXT_SECONDARY)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(3) }
+        }
+        textCol.addView(subtitleView)
+
+        row.addView(textCol)
+        return row to subtitleView
+    }
+
     private fun createToggleRow(title: String, subtitle: String, toggle: Switch): View {
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -1162,17 +1290,33 @@ class MainActivity : Activity() {
         }
     }
 
+    private enum class BadgeTone { OK, STANDBY, WARN }
+
     private fun styleStatusBadge(badge: TextView, text: String, ok: Boolean) {
+        styleStatusBadge(badge, text, if (ok) BadgeTone.OK else BadgeTone.WARN)
+    }
+
+    private fun styleStatusBadge(badge: TextView, text: String, tone: BadgeTone) {
+        val textColor = when (tone) {
+            BadgeTone.OK -> COLOR_OK_TEXT
+            BadgeTone.STANDBY -> COLOR_STANDBY_TEXT
+            BadgeTone.WARN -> COLOR_WARN_TEXT
+        }
+        val bgColor = when (tone) {
+            BadgeTone.OK -> COLOR_OK_BG
+            BadgeTone.STANDBY -> COLOR_STANDBY_BG
+            BadgeTone.WARN -> COLOR_WARN_BG
+        }
         badge.text = text
-        badge.setTextColor(if (ok) COLOR_OK_TEXT else COLOR_WARN_TEXT)
+        badge.setTextColor(textColor)
         val existing = badge.background as? GradientDrawable
         if (existing != null) {
-            existing.setColor(if (ok) COLOR_OK_BG else COLOR_WARN_BG)
+            existing.setColor(bgColor)
         } else {
             badge.background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
                 cornerRadius = dp(6).toFloat()
-                setColor(if (ok) COLOR_OK_BG else COLOR_WARN_BG)
+                setColor(bgColor)
             }
         }
     }
@@ -1233,7 +1377,11 @@ class MainActivity : Activity() {
         private const val COLOR_TEXT_MUTED = 0x66FFFFFF
         private const val COLOR_OK_BG = 0x2A34D399
         private const val COLOR_OK_TEXT = 0xFF34D399.toInt()
+        private const val COLOR_STANDBY_BG = 0x2A60A5FA
+        private const val COLOR_STANDBY_TEXT = 0xFF93C5FD.toInt()
         private const val COLOR_WARN_BG = 0x2AFBBF24
         private const val COLOR_WARN_TEXT = 0xFFFBBF24.toInt()
+        private const val STANDBY_MONITOR_TEXT =
+            "Standby mode: connect a hardware keyboard to activate SnapSwitch"
     }
 }

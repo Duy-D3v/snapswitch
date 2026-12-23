@@ -65,4 +65,73 @@ object HardwareKeyboardDetector {
 
     fun hasConnectedKeyboard(context: Context? = null): Boolean =
         findConnectedKeyboardName(context) != null
+
+    enum class EngineState { ACTIVE, STANDBY, STOPPED }
+
+    data class RuntimeStatus(
+        val keyboardConnected: Boolean,
+        val keyboardBadge: String,
+        val keyboardDetail: String,
+        val engineState: EngineState,
+        val engineBadge: String,
+        val engineDetail: String
+    )
+
+    fun resolveRuntimeStatus(
+        serviceRunning: Boolean,
+        hasKeyFilter: Boolean,
+        keyboardOnlyMode: Boolean,
+        isActiveForKeyboard: Boolean,
+        keyboardName: String?
+    ): RuntimeStatus {
+        val cleanKbName = keyboardName?.trim()?.takeIf { it.isNotBlank() }
+        val kbConnected = cleanKbName != null
+        val kbBadge = if (kbConnected) "CONNECTED" else "NOT DETECTED"
+        val kbDetail = if (kbConnected) {
+            "Detected: $cleanKbName"
+        } else {
+            "No Bluetooth, USB, or Pogo keyboard connected"
+        }
+
+        val (engineState, engineBadge, engineDetail) = when {
+            !serviceRunning -> Triple(
+                EngineState.STOPPED,
+                "STOPPED",
+                "Enable Accessibility Service to activate SnapSwitch"
+            )
+            !hasKeyFilter -> Triple(
+                EngineState.STOPPED,
+                "NO KEY ACCESS",
+                "Re-enable Accessibility Service to allow key filtering"
+            )
+            keyboardOnlyMode && !isActiveForKeyboard -> Triple(
+                EngineState.STANDBY,
+                "STANDBY",
+                "Sleeping (0% CPU, Shizuku off) • Waiting for keyboard"
+            )
+            keyboardOnlyMode && isActiveForKeyboard -> Triple(
+                EngineState.ACTIVE,
+                "ACTIVE",
+                "Running • Listening for Alt+Tab (${cleanKbName ?: "Hardware Keyboard"})"
+            )
+            else -> Triple(
+                EngineState.ACTIVE,
+                "ACTIVE",
+                if (cleanKbName != null) {
+                    "Running • Always-on ($cleanKbName)"
+                } else {
+                    "Running • Always-on (Keyboard-Only OFF)"
+                }
+            )
+        }
+
+        return RuntimeStatus(
+            keyboardConnected = kbConnected,
+            keyboardBadge = kbBadge,
+            keyboardDetail = kbDetail,
+            engineState = engineState,
+            engineBadge = engineBadge,
+            engineDetail = engineDetail
+        )
+    }
 }
