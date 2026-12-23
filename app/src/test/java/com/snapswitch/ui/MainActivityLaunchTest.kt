@@ -166,6 +166,12 @@ class MainActivityLaunchTest {
         assertTrue(prefs.keepAliveEnabled)
         prefs.setKeepAliveEnabled(false)
         assertFalse(prefs.keepAliveEnabled)
+
+        assertTrue("keyboardOnlyMode must default ON for battery saving", prefs.keyboardOnlyMode)
+        prefs.setKeyboardOnlyMode(false)
+        assertFalse(prefs.keyboardOnlyMode)
+        prefs.setKeyboardOnlyMode(true)
+        assertTrue(prefs.keyboardOnlyMode)
     }
 
     @Test

@@ -10,9 +10,12 @@ import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
+import android.hardware.input.InputManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
 import android.util.Log
 import android.util.TypedValue
@@ -52,10 +55,20 @@ class MainActivity : Activity() {
     private lateinit var zeroAnimSwitch: Switch
     private lateinit var thumbnailsSwitch: Switch
     private lateinit var keepAliveSwitch: Switch
+    private lateinit var keyboardOnlySwitch: Switch
     private lateinit var keyMonitorText: TextView
 
     private var rootContentView: View? = null
     private var systemBarsRunnable: Runnable? = null
+    private var inputManager: InputManager? = null
+    private var inputListenerRegistered: Boolean = false
+    private val uiHandler = Handler(Looper.getMainLooper())
+
+    private val inputDeviceListener = object : InputManager.InputDeviceListener {
+        override fun onInputDeviceAdded(deviceId: Int) = refreshStatusIndicators()
+        override fun onInputDeviceRemoved(deviceId: Int) = refreshStatusIndicators()
+        override fun onInputDeviceChanged(deviceId: Int) = refreshStatusIndicators()
+    }
 
     private val shizukuStatusListener: (ShizukuBridge.Status) -> Unit = {
         runOnUiThread {
@@ -116,10 +129,21 @@ class MainActivity : Activity() {
         prefs.reload()
         refreshStatusIndicators()
         syncControlsFromPrefs()
-        SnapSwitchAccessibilityService.instance?.setKeyDebugListener(keyDebugListener)
-        // Start KeepAliveService from foreground Activity (exempt from Android 14/15 background FGS blocks)
+        val svc = SnapSwitchAccessibilityService.instance
+        svc?.setKeyDebugListener(keyDebugListener)
+        if (!inputListenerRegistered) {
+            try {
+                val im = getSystemService(Context.INPUT_SERVICE) as? InputManager
+                im?.registerInputDeviceListener(inputDeviceListener, uiHandler)
+                inputManager = im
+                inputListenerRegistered = im != null
+            } catch (_: Throwable) {
+            }
+        }
+        // Start KeepAliveService from foreground Activity ONLY when active for keyboard
         if (prefs.keepAliveEnabled &&
-            SnapSwitchAccessibilityService.isRunning() &&
+            svc != null &&
+            svc.isActiveForKeyboard &&
             !com.snapswitch.service.KeepAliveService.isRunning
         ) {
             com.snapswitch.service.KeepAliveService.start(this)
@@ -133,6 +157,14 @@ class MainActivity : Activity() {
     }
 
     override fun onPause() {
+        if (inputListenerRegistered) {
+            try {
+                inputManager?.unregisterInputDeviceListener(inputDeviceListener)
+            } catch (_: Throwable) {
+            }
+            inputListenerRegistered = false
+            inputManager = null
+        }
         SnapSwitchAccessibilityService.instance?.setKeyDebugListener(null)
         super.onPause()
     }
@@ -517,7 +549,21 @@ class MainActivity : Activity() {
         )
         card.addView(createDivider())
 
-        // 6. Max Apps
+        // 6. Hardware Keyboard Only (Battery Saver)
+        keyboardOnlySwitch = createSwitch(prefs.keyboardOnlyMode) { checked ->
+            prefs.setKeyboardOnlyMode(checked)
+            refreshStatusIndicators()
+        }
+        card.addView(
+            createToggleRow(
+                title = "Hardware Keyboard Only (Battery Saver)",
+                subtitle = "Deep sleep (0% CPU & Shizuku off) until a Bluetooth, USB, or Pogo keyboard connects",
+                toggle = keyboardOnlySwitch
+            )
+        )
+        card.addView(createDivider())
+
+        // 7. Max Apps
         card.addView(
             settingBlockTitle(
                 "Max Apps in HUD",
@@ -620,17 +666,22 @@ class MainActivity : Activity() {
 
     private fun refreshStatusIndicators() {
         val svc = SnapSwitchAccessibilityService.instance
+        val sleepingForNoKb = svc != null && prefs.keyboardOnlyMode && !svc.isActiveForKeyboard
         when {
             svc == null -> {
                 styleStatusBadge(a11yStatusBadge, text = "DISABLED", ok = false)
             }
 
-            svc.hasKeyFilterCapability -> {
-                styleStatusBadge(a11yStatusBadge, text = "ACTIVE • KEYS OK", ok = true)
+            !svc.hasKeyFilterCapability -> {
+                styleStatusBadge(a11yStatusBadge, text = "RE-ENABLE A11Y", ok = false)
+            }
+
+            sleepingForNoKb -> {
+                styleStatusBadge(a11yStatusBadge, text = "STANDBY • NO KB", ok = true)
             }
 
             else -> {
-                styleStatusBadge(a11yStatusBadge, text = "RE-ENABLE A11Y", ok = false)
+                styleStatusBadge(a11yStatusBadge, text = "ACTIVE • KEYS OK", ok = true)
             }
         }
 
@@ -641,8 +692,13 @@ class MainActivity : Activity() {
             }
 
             ShizukuBridge.Status.BINDING -> {
-                styleStatusBadge(shizukuStatusBadge, "BINDING", ok = true)
-                shizukuActionBtn.text = "Reconnect"
+                if (sleepingForNoKb) {
+                    styleStatusBadge(shizukuStatusBadge, "SLEEPING (NO KB)", ok = true)
+                    shizukuActionBtn.text = "Standby"
+                } else {
+                    styleStatusBadge(shizukuStatusBadge, "BINDING", ok = true)
+                    shizukuActionBtn.text = "Reconnect"
+                }
             }
 
             ShizukuBridge.Status.PERMISSION_REQUIRED -> {
@@ -655,12 +711,17 @@ class MainActivity : Activity() {
                 shizukuActionBtn.text = "Open Shizuku"
             }
         }
+
+        if (::keyMonitorText.isInitialized && sleepingForNoKb) {
+            keyMonitorText.text = "Standby mode: connect a hardware keyboard to activate SnapSwitch"
+        }
     }
 
     private fun syncControlsFromPrefs() {
         zeroAnimSwitch.isChecked = prefs.zeroAnimSwitch
         thumbnailsSwitch.isChecked = prefs.thumbnailsEnabled
         keepAliveSwitch.isChecked = prefs.keepAliveEnabled
+        keyboardOnlySwitch.isChecked = prefs.keyboardOnlyMode
         updateTriggerSelection()
         updateMaxAppsSelection()
     }

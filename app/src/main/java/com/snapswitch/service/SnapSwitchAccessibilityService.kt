@@ -10,6 +10,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.hardware.input.InputManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -22,6 +23,7 @@ import android.view.accessibility.AccessibilityEvent
 import com.snapswitch.RecentTaskInfo
 import com.snapswitch.core.CycleStateMachine
 import com.snapswitch.core.FallbackTaskTracker
+import com.snapswitch.core.HardwareKeyboardDetector
 import com.snapswitch.core.RecentsParser
 import com.snapswitch.core.SnapSwitchPrefs
 import com.snapswitch.core.ThumbnailCache
@@ -132,6 +134,32 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
         private set
 
     @Volatile
+    var connectedKeyboardName: String? = null
+        private set
+
+    @Volatile
+    var isActiveForKeyboard: Boolean = false
+        private set
+
+    private var inputManager: InputManager? = null
+    private var inputListenerRegistered: Boolean = false
+    private var lastPowerActiveState: Boolean? = null
+
+    private val inputDeviceListener = object : InputManager.InputDeviceListener {
+        override fun onInputDeviceAdded(deviceId: Int) {
+            updateKeyboardPowerState(reason = "device_added:$deviceId")
+        }
+
+        override fun onInputDeviceRemoved(deviceId: Int) {
+            updateKeyboardPowerState(reason = "device_removed:$deviceId")
+        }
+
+        override fun onInputDeviceChanged(deviceId: Int) {
+            updateKeyboardPowerState(reason = "device_changed:$deviceId")
+        }
+    }
+
+    @Volatile
     var lastKeySummary: String = "Press Alt+Tab to test"
         private set
 
@@ -162,7 +190,9 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
 
     private val shizukuConnectListener: (ShizukuBridge.Status) -> Unit = { status ->
         if (status == ShizukuBridge.Status.CONNECTED) {
-            scheduleRecentsWarmup(0L)
+            if (isActiveForKeyboard) {
+                scheduleRecentsWarmup(0L)
+            }
         } else {
             hasShizukuRecentsSnapshot = false
         }
@@ -275,8 +305,9 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
                     }
                 }
 
-                SnapSwitchPrefs.KEY_MAX_APPS -> scheduleRecentsWarmup(0L)
+                SnapSwitchPrefs.KEY_MAX_APPS -> if (isActiveForKeyboard) scheduleRecentsWarmup(0L)
                 SnapSwitchPrefs.KEY_KEEP_ALIVE -> syncKeepAliveService()
+                SnapSwitchPrefs.KEY_KEYBOARD_ONLY -> updateKeyboardPowerState(reason = "pref_changed")
             }
         }
 
@@ -297,10 +328,9 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
         hudController.attach()
 
         registerShizukuListeners()
+        registerInputDeviceListener()
         ShizukuBridge.addStatusListener(shizukuConnectListener)
-        ShizukuBridge.setDaemonActive(true)
-        syncKeepAliveService()
-        scheduleRecentsWarmup(0L)
+        updateKeyboardPowerState(reason = "service_connected")
 
         val filter = IntentFilter().apply {
             addAction(Intent.ACTION_SCREEN_OFF)
@@ -343,9 +373,81 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
         shizukuListenersRegistered = false
     }
 
+    private fun registerInputDeviceListener() {
+        if (inputListenerRegistered) return
+        try {
+            val im = getSystemService(Context.INPUT_SERVICE) as? InputManager ?: return
+            im.registerInputDeviceListener(inputDeviceListener, mainHandler)
+            inputManager = im
+            inputListenerRegistered = true
+        } catch (t: Throwable) {
+            Log.w(VERIFY_TAG, "Failed registering InputDeviceListener: ${t.message}")
+        }
+    }
+
+    private fun unregisterInputDeviceListener() {
+        if (!inputListenerRegistered) return
+        try {
+            inputManager?.unregisterInputDeviceListener(inputDeviceListener)
+        } catch (_: Throwable) {
+        }
+        inputListenerRegistered = false
+        inputManager = null
+    }
+
+    private fun updateKeyboardPowerState(reason: String) {
+        if (!::prefs.isInitialized || !::hudController.isInitialized) return
+        try {
+            val kbName = HardwareKeyboardDetector.findConnectedKeyboardName(this)
+            connectedKeyboardName = kbName
+            val shouldBeActive = !prefs.keyboardOnlyMode || kbName != null
+            isActiveForKeyboard = shouldBeActive
+            if (shouldBeActive == lastPowerActiveState) return
+            lastPowerActiveState = shouldBeActive
+
+            if (shouldBeActive) {
+                // Restore window-state-changed events for recents/screenshot tracking
+                setAccessibilityEventTypes(AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED)
+                ShizukuBridge.setDaemonActive(true)
+                syncKeepAliveService()
+                scheduleRecentsWarmup(100L)
+                Log.i(VERIFY_TAG, "power=ACTIVE kb=${kbName ?: "always_on"} reason=$reason")
+            } else {
+                // Deep battery standby: zero window events, stop Shizuku UserService & KeepAlive, drop RAM caches
+                setAccessibilityEventTypes(0)
+                stateMachine.resetAll()
+                cancelPendingCaptures()
+                cancelPendingHudReveal()
+                mainHandler.removeCallbacks(refreshRecentsRunnable)
+                hudSessionId.incrementAndGet()
+                hudController.hide()
+                ShizukuBridge.setDaemonActive(false)
+                ShizukuBridge.unbind()
+                KeepAliveService.stop(this)
+                thumbnailCache.trimToSize(0)
+                if (::metadataCache.isInitialized) metadataCache.trimToSize(0)
+                Log.i(VERIFY_TAG, "power=STANDBY reason=$reason")
+            }
+        } catch (t: Throwable) {
+            Log.e(VERIFY_TAG, "updateKeyboardPowerState guard caught: ${t.message}", t)
+        }
+    }
+
+    private fun setAccessibilityEventTypes(eventTypes: Int) {
+        try {
+            val info = serviceInfo ?: return
+            if (info.eventTypes != eventTypes) {
+                info.eventTypes = eventTypes
+                serviceInfo = info
+            }
+        } catch (t: Throwable) {
+            Log.w(VERIFY_TAG, "setAccessibilityEventTypes warning: ${t.message}")
+        }
+    }
+
     private fun syncKeepAliveService() {
         if (!::prefs.isInitialized) return
-        if (prefs.keepAliveEnabled) {
+        if (prefs.keepAliveEnabled && isActiveForKeyboard) {
             KeepAliveService.start(this)
         } else {
             KeepAliveService.stop(this)
@@ -353,6 +455,7 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        if (!isActiveForKeyboard) return
         if (!::hudController.isInitialized || !::prefs.isInitialized) return
         if (event == null || event.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return
         try {
@@ -400,6 +503,13 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
 
     override fun onKeyEvent(event: KeyEvent?): Boolean {
         if (event == null || !::hudController.isInitialized || !::prefs.isInitialized) return false
+        if (!isActiveForKeyboard) {
+            // Self-heal wakeup if a real keyboard emits the trigger before InputDeviceListener fires
+            if (event.deviceId > 0 && event.keyCode == prefs.triggerKey.keyCode) {
+                updateKeyboardPowerState(reason = "key_wakeup")
+            }
+            if (!isActiveForKeyboard) return false
+        }
         return try {
             handleKeyEventInternal(event)
         } catch (t: Throwable) {
@@ -572,6 +682,7 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
     }
 
     override fun onDestroy() {
+        unregisterInputDeviceListener()
         unregisterShizukuListeners()
         ShizukuBridge.removeStatusListener(shizukuConnectListener)
         ShizukuBridge.setDaemonActive(false)
@@ -707,6 +818,7 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
             Log.i(
                 VERIFY_TAG,
                 "verify=status a11y=connected keyFilterCap=$hasKeyFilterCapability shizuku=${ShizukuBridge.getStatus()} " +
+                    "kbOnly=${prefs.keyboardOnlyMode} kbActive=$isActiveForKeyboard kb=${connectedKeyboardName ?: "none"} " +
                     "keepAlive=${KeepAliveService.isRunning} keepAlivePref=${prefs.keepAliveEnabled} " +
                     "trigger=${prefs.triggerKey.label} zeroAnim=${prefs.zeroAnimSwitch} " +
                     "restoreMs=${prefs.restoreDelayMs} thumbsEnabled=${prefs.thumbnailsEnabled} " +
