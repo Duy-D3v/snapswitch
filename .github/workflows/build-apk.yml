@@ -86,7 +86,6 @@ jobs:
           mkdir -p dist
           OUT_APK="dist/SnapSwitch-v${VERSION}-release.apk"
           cp app/build/outputs/apk/release/app-release.apk "$OUT_APK"
-          cp app/build/outputs/apk/release/app-release.apk "dist/SnapSwitch-release.apk"
           SIZE=$(stat -c%s "$OUT_APK")
           echo "Built $OUT_APK ($SIZE bytes)"
           if [ "$SIZE" -ge 2097152 ]; then
@@ -108,12 +107,11 @@ jobs:
         run: |
           TAG="v${{ steps.meta.outputs.version }}"
           VERSIONED_APK="dist/SnapSwitch-v${{ steps.meta.outputs.version }}-release.apk"
-          LATEST_APK="dist/SnapSwitch-release.apk"
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$VERSIONED_APK" "$LATEST_APK" --clobber
+            gh release upload "$TAG" "$VERSIONED_APK" --clobber
             gh release edit "$TAG" --latest
           else
-            gh release create "$TAG" "$VERSIONED_APK" "$LATEST_APK" \
+            gh release create "$TAG" "$VERSIONED_APK" \
               --title "SnapSwitch $TAG" \
               --generate-notes \
               --latest
