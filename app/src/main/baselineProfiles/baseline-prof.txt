@@ -1,0 +1,28 @@
+# ART Baseline Profile for SnapSwitch hot runtime paths (AGP 8.6.1+ HRF format).
+# R8 automatically rewrites these rules against mapping.txt for minified release builds.
+
+# Accessibility service & Alt+Tab HUD overlay
+Lcom/snapswitch/service/SnapSwitchAccessibilityService;
+HSPLcom/snapswitch/service/SnapSwitchAccessibilityService;->**(**)**
+Lcom/snapswitch/service/HudOverlayController;
+HSPLcom/snapswitch/service/HudOverlayController;->**(**)**
+
+# Core switching, pagination, caching, detection, and preferences
+Lcom/snapswitch/core/CycleStateMachine;
+HSPLcom/snapswitch/core/CycleStateMachine;->**(**)**
+Lcom/snapswitch/core/HudPaginator;
+HSPLcom/snapswitch/core/HudPaginator;->**(**)**
+Lcom/snapswitch/core/ThumbnailCache;
+HSPLcom/snapswitch/core/ThumbnailCache;->**(**)**
+Lcom/snapswitch/core/HardwareKeyboardDetector;
+HSPLcom/snapswitch/core/HardwareKeyboardDetector;->**(**)**
+Lcom/snapswitch/core/RecentsParser;
+HSPLcom/snapswitch/core/RecentsParser;->**(**)**
+Lcom/snapswitch/core/SnapSwitchPrefs;
+HSPLcom/snapswitch/core/SnapSwitchPrefs;->**(**)**
+
+# Shizuku IPC bridge & privileged task switcher UserService
+Lcom/snapswitch/shizuku/ShizukuBridge;
+HSPLcom/snapswitch/shizuku/ShizukuBridge;->**(**)**
+Lcom/snapswitch/shizuku/SwitcherUserService;
+HSPLcom/snapswitch/shizuku/SwitcherUserService;->**(**)**
