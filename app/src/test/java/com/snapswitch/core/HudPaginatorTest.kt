@@ -153,4 +153,32 @@ class HudPaginatorTest {
         assertEquals(8, portraitSeven.cardsPerPage)
         assertEquals(1, portraitSeven.totalPages)
     }
+
+    @Test
+    fun computesVisiblePageRangeForAllEdgeCases() {
+        // Empty and negative item counts
+        assertEquals(IntRange.EMPTY, HudPaginator.visiblePageRange(itemCount = 0, selectedIndex = 0, cardsPerPage = 6))
+        assertEquals(IntRange.EMPTY, HudPaginator.visiblePageRange(itemCount = -3, selectedIndex = 1, cardsPerPage = 6))
+
+        // Single page
+        assertEquals(0..3, HudPaginator.visiblePageRange(itemCount = 4, selectedIndex = 1, cardsPerPage = 6))
+
+        // Page 0 and Page 1
+        assertEquals(0..5, HudPaginator.visiblePageRange(itemCount = 15, selectedIndex = 0, cardsPerPage = 6))
+        assertEquals(0..5, HudPaginator.visiblePageRange(itemCount = 15, selectedIndex = 5, cardsPerPage = 6))
+        assertEquals(6..11, HudPaginator.visiblePageRange(itemCount = 15, selectedIndex = 6, cardsPerPage = 6))
+        assertEquals(6..11, HudPaginator.visiblePageRange(itemCount = 15, selectedIndex = 11, cardsPerPage = 6))
+
+        // Partial last page
+        assertEquals(12..14, HudPaginator.visiblePageRange(itemCount = 15, selectedIndex = 12, cardsPerPage = 6))
+        assertEquals(12..14, HudPaginator.visiblePageRange(itemCount = 15, selectedIndex = 14, cardsPerPage = 6))
+
+        // Out-of-range selectedIndex clamped safely
+        assertEquals(0..5, HudPaginator.visiblePageRange(itemCount = 15, selectedIndex = -5, cardsPerPage = 6))
+        assertEquals(12..14, HudPaginator.visiblePageRange(itemCount = 15, selectedIndex = 99, cardsPerPage = 6))
+
+        // Zero / negative cardsPerPage clamped to 1
+        assertEquals(2..2, HudPaginator.visiblePageRange(itemCount = 5, selectedIndex = 2, cardsPerPage = 0))
+        assertEquals(2..2, HudPaginator.visiblePageRange(itemCount = 5, selectedIndex = 2, cardsPerPage = -4))
+    }
 }

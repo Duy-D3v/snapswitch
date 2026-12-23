@@ -343,6 +343,8 @@ class HudOverlayController(
 
     fun getColumnsPerRow(): Int = currentColumnsPerRow
 
+    fun getCardsPerPage(): Int = currentCardsPerPage.coerceAtLeast(1)
+
     fun getPaginationSummary(): String {
         return "cols=$currentColumnsPerRow rows=$currentRowsPerPage cardsPerPage=$currentCardsPerPage " +
             "totalPages=$currentTotalPages activeCount=$activeCount page=$currentPage"
@@ -680,6 +682,7 @@ class HudOverlayController(
         for (i in 0 until activeCount) {
             val slot = cardSlots[i]
             if (slot.root.visibility != View.VISIBLE || slot.boundPackageName != packageName) continue
+            if (slot.boundBitmap === bitmap && slot.thumbView.visibility == View.VISIBLE) continue
 
             val wasPlaceholder = slot.thumbView.visibility != View.VISIBLE || slot.thumbView.drawable == null
             val targetAlpha = if (i == currentSelectedIndex) 1.0f else UNSELECTED_THUMB_ALPHA

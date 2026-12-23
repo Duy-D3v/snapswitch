@@ -78,6 +78,16 @@ object HudPaginator {
         return page * perPage
     }
 
+    fun visiblePageRange(itemCount: Int, selectedIndex: Int, cardsPerPage: Int): IntRange {
+        if (itemCount <= 0) return IntRange.EMPTY
+        val perPage = max(cardsPerPage, 1)
+        val clampedIndex = selectedIndex.coerceIn(0, itemCount - 1)
+        val page = pageForIndex(clampedIndex, perPage)
+        val start = pageStartIndex(page, perPage)
+        val endExclusive = minOf(start + perPage, itemCount)
+        return start until endExclusive
+    }
+
     fun shouldAnimatePageChange(previousPage: Int, targetPage: Int): Boolean {
         return previousPage >= 0 && targetPage >= 0 && previousPage != targetPage
     }
