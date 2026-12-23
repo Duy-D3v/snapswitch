@@ -92,6 +92,7 @@ class HudOverlayController(
 
     var onPageNavigated: ((Int) -> Unit)? = null
     var onCardHovered: ((Int) -> Unit)? = null
+    var onCardCloseClicked: ((Int) -> Unit)? = null
 
     private class PageSlot(
         val root: LinearLayout,
@@ -104,6 +105,9 @@ class HudOverlayController(
         val thumbContainer: FrameLayout,
         val thumbView: ImageView,
         val fallbackIconView: ImageView,
+        val closeBtn: TextView,
+        val closeNormalBg: GradientDrawable,
+        val closeHoverBg: GradientDrawable,
         val footer: LinearLayout,
         val smallIconView: ImageView,
         val labelView: TextView,
@@ -494,6 +498,7 @@ class HudOverlayController(
                 slot.root.visibility = View.VISIBLE
 
                 val targetRow = if (rowIdx == 0) pageSlots[pageIdx].row1 else pageSlots[pageIdx].row2
+                (slot.root.parent as? ViewGroup)?.removeView(slot.root)
                 targetRow.addView(slot.root)
             }
 
@@ -649,6 +654,10 @@ class HudOverlayController(
             slot.root.elevation = if (isSelected) dp(6).toFloat() else 0f
             slot.labelView.setTextColor(if (isSelected) COLOR_TEXT_PRIMARY else COLOR_TEXT_SECONDARY)
             slot.footer.alpha = if (isSelected) 1.0f else 0.88f
+            slot.closeBtn.alpha = if (isSelected) 1.0f else 0.55f
+            if (!isSelected) {
+                slot.closeBtn.background = slot.closeNormalBg
+            }
             if (slot.thumbView.visibility == View.VISIBLE) {
                 slot.thumbView.alpha = if (isSelected) 1.0f else UNSELECTED_THUMB_ALPHA
             }
@@ -970,8 +979,42 @@ class HudOverlayController(
             layoutParams = FrameLayout.LayoutParams(size, size, Gravity.CENTER)
         }
 
+        val closeNormalBg = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(7).toFloat()
+            setColor(COLOR_CLOSE_BG)
+            setStroke(dp(1), COLOR_CLOSE_BORDER)
+        }
+
+        val closeHoverBg = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(7).toFloat()
+            setColor(COLOR_CLOSE_HOVER_BG)
+            setStroke(dp(1), COLOR_CLOSE_HOVER_BORDER)
+        }
+
+        val closeBtn = TextView(context).apply {
+            text = "×"
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            includeFontPadding = false
+            background = closeNormalBg
+            alpha = 0.55f
+            isClickable = true
+            isFocusable = false
+            contentDescription = "Close app"
+            val size = dp(26)
+            layoutParams = FrameLayout.LayoutParams(size, size, Gravity.TOP or Gravity.END).apply {
+                topMargin = dp(6)
+                marginEnd = dp(6)
+            }
+        }
+
         thumbContainer.addView(thumbView)
         thumbContainer.addView(fallbackIconView)
+        thumbContainer.addView(closeBtn)
         cardRoot.addView(thumbContainer)
 
         val footer = LinearLayout(context).apply {
@@ -1017,6 +1060,9 @@ class HudOverlayController(
             thumbContainer = thumbContainer,
             thumbView = thumbView,
             fallbackIconView = fallbackIconView,
+            closeBtn = closeBtn,
+            closeNormalBg = closeNormalBg,
+            closeHoverBg = closeHoverBg,
             footer = footer,
             smallIconView = smallIconView,
             labelView = labelView,
@@ -1031,6 +1077,28 @@ class HudOverlayController(
         }
         cardRoot.setOnHoverListener { _, event ->
             handlePointerHover(event, cardIndex = slot.boundIndex)
+        }
+        closeBtn.setOnClickListener {
+            val idx = slot.boundIndex
+            if (idx >= 0) onCardCloseClicked?.invoke(idx)
+        }
+        closeBtn.setOnHoverListener { _, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_HOVER_ENTER -> {
+                    closeBtn.background = closeHoverBg
+                    closeBtn.alpha = 1.0f
+                    handlePointerHover(event, cardIndex = slot.boundIndex)
+                }
+                MotionEvent.ACTION_HOVER_MOVE -> {
+                    handlePointerHover(event, cardIndex = slot.boundIndex)
+                }
+                MotionEvent.ACTION_HOVER_EXIT -> {
+                    closeBtn.background = closeNormalBg
+                    closeBtn.alpha = if (slot.boundIndex == currentSelectedIndex) 1.0f else 0.55f
+                    true
+                }
+                else -> false
+            }
         }
         return slot
     }
@@ -1063,6 +1131,10 @@ class HudOverlayController(
         private const val COLOR_DOT_INACTIVE = 0x52FFFFFF
         private const val COLOR_TEXT_PRIMARY = 0xF5FFFFFF.toInt()
         private const val COLOR_TEXT_SECONDARY = 0xB8FFFFFF.toInt()
+        private const val COLOR_CLOSE_BG = 0xCC181B22.toInt()
+        private const val COLOR_CLOSE_BORDER = 0x38FFFFFF
+        private const val COLOR_CLOSE_HOVER_BG = 0xFFE81123.toInt()
+        private const val COLOR_CLOSE_HOVER_BORDER = 0x55FFFFFF
 
         private const val FLAGS_HIDDEN =
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or

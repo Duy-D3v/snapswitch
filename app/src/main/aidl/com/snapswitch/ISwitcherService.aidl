@@ -23,4 +23,6 @@ interface ISwitcherService {
     oneway void cancelZeroAnim() = 5;
 
     byte[] getTaskThumbnail(int taskId, int maxWidth, int maxHeight) = 6;
+
+    boolean removeTask(int taskId, String packageName) = 7;
 }

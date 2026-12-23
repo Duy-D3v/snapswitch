@@ -45,7 +45,6 @@ class MainActivity : Activity() {
     private lateinit var shizukuActionBtn: TextView
 
     private val triggerOptionViews = LinkedHashMap<TriggerKey, TextView>()
-    private val delayOptionViews = LinkedHashMap<Int, TextView>()
     private val maxAppsOptionViews = LinkedHashMap<Int, TextView>()
 
     private lateinit var zeroAnimSwitch: Switch
@@ -116,6 +115,19 @@ class MainActivity : Activity() {
         refreshStatusIndicators()
         syncControlsFromPrefs()
         SnapSwitchAccessibilityService.instance?.setKeyDebugListener(keyDebugListener)
+        // Start KeepAliveService from foreground Activity (exempt from Android 14/15 background FGS blocks)
+        if (prefs.keepAliveEnabled &&
+            SnapSwitchAccessibilityService.isRunning() &&
+            !com.snapswitch.service.KeepAliveService.isRunning
+        ) {
+            com.snapswitch.service.KeepAliveService.start(this)
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onBackPressed() {
+        // Move task to back instead of destroying Activity so HyperOS never reaps the daemon process
+        moveTaskToBack(true)
     }
 
     override fun onPause() {
@@ -136,7 +148,6 @@ class MainActivity : Activity() {
         rootContentView?.setOnApplyWindowInsetsListener(null)
         rootContentView = null
         triggerOptionViews.clear()
-        delayOptionViews.clear()
         maxAppsOptionViews.clear()
         super.onDestroy()
     }
@@ -471,23 +482,13 @@ class MainActivity : Activity() {
         card.addView(
             createToggleRow(
                 title = "Zero-Animation Switch",
-                subtitle = "Temporarily zeroes window & transition scales for instant switching",
+                subtitle = "Instant ~0ms switching (auto-zeroes transition animations)",
                 toggle = zeroAnimSwitch
             )
         )
         card.addView(createDivider())
 
-        // 3. Restore Delay
-        card.addView(
-            settingBlockTitle(
-                "Animation Restore Delay",
-                "Delay before restoring original system animation scales"
-            )
-        )
-        card.addView(buildRestoreDelaySelector())
-        card.addView(createDivider())
-
-        // 4. Live Thumbnails
+        // 3. Live Thumbnails
         thumbnailsSwitch = createSwitch(prefs.thumbnailsEnabled) { checked ->
             prefs.setThumbnailsEnabled(checked)
         }
@@ -547,31 +548,6 @@ class MainActivity : Activity() {
             row.addView(pill)
         }
         updateTriggerSelection()
-        return row
-    }
-
-    private fun buildRestoreDelaySelector(): View {
-        val row = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(10) }
-        }
-        delayOptionViews.clear()
-        SnapSwitchPrefs.RESTORE_DELAY_OPTIONS.forEachIndexed { idx, delay ->
-            val pill = createSegmentPill("${delay}ms") {
-                prefs.setRestoreDelayMs(delay)
-                updateDelaySelection()
-            }
-            val lp = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                if (idx < SnapSwitchPrefs.RESTORE_DELAY_OPTIONS.lastIndex) marginEnd = dp(8)
-            }
-            pill.layoutParams = lp
-            delayOptionViews[delay] = pill
-            row.addView(pill)
-        }
-        updateDelaySelection()
         return row
     }
 
@@ -679,7 +655,6 @@ class MainActivity : Activity() {
         thumbnailsSwitch.isChecked = prefs.thumbnailsEnabled
         keepAliveSwitch.isChecked = prefs.keepAliveEnabled
         updateTriggerSelection()
-        updateDelaySelection()
         updateMaxAppsSelection()
     }
 
@@ -687,13 +662,6 @@ class MainActivity : Activity() {
         val selected = prefs.triggerKey
         for ((key, view) in triggerOptionViews) {
             styleSegmentPill(view, key == selected)
-        }
-    }
-
-    private fun updateDelaySelection() {
-        val selected = prefs.restoreDelayMs
-        for ((value, view) in delayOptionViews) {
-            styleSegmentPill(view, value == selected)
         }
     }
 

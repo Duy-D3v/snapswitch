@@ -35,7 +35,7 @@ class SnapSwitchPrefs(context: Context) {
         private set
 
     @Volatile
-    var restoreDelayMs: Int = DEFAULT_RESTORE_DELAY_MS
+    var restoreDelayMs: Int = OPTIMAL_RESTORE_DELAY_MS
         private set
 
     @Volatile
@@ -90,7 +90,7 @@ class SnapSwitchPrefs(context: Context) {
     fun reload() {
         triggerKey = TriggerKey.fromPref(prefs.getString(KEY_TRIGGER, TriggerKey.TAB.prefValue))
         zeroAnimSwitch = prefs.getBoolean(KEY_ZERO_ANIM, true)
-        restoreDelayMs = prefs.getInt(KEY_RESTORE_DELAY, DEFAULT_RESTORE_DELAY_MS).coerceIn(30, 1000)
+        restoreDelayMs = OPTIMAL_RESTORE_DELAY_MS
         thumbnailsEnabled = prefs.getBoolean(KEY_THUMBNAILS, true)
         maxApps = prefs.getInt(KEY_MAX_APPS, DEFAULT_MAX_APPS).coerceIn(4, 40)
         keepAliveEnabled = prefs.getBoolean(KEY_KEEP_ALIVE, defaultKeepAliveEnabled())
@@ -140,7 +140,8 @@ class SnapSwitchPrefs(context: Context) {
         const val KEY_MAX_APPS = "max_apps"
         const val KEY_KEEP_ALIVE = "keep_alive_enabled"
 
-        const val DEFAULT_RESTORE_DELAY_MS = 80
+        const val OPTIMAL_RESTORE_DELAY_MS = 45
+        const val DEFAULT_RESTORE_DELAY_MS = OPTIMAL_RESTORE_DELAY_MS
         const val DEFAULT_MAX_APPS = 40
 
         val RESTORE_DELAY_OPTIONS = intArrayOf(40, 80, 150, 250)

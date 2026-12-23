@@ -108,6 +108,16 @@ class ThumbnailCache(val maxEntries: Int = MAX_ENTRIES) {
     }
 
     /**
+     * Evicts cached bitmap and metadata for a single closed app.
+     */
+    fun remove(packageName: String) {
+        if (packageName.isBlank()) return
+        cache.remove(packageName)
+        entryMeta.remove(packageName)
+        taskIdToPackage.entries.removeIf { (_, pkg) -> pkg == packageName }
+    }
+
+    /**
      * Purges cached thumbnails and metadata for packages no longer in the active recents list.
      */
     fun retainPackages(activePackages: Set<String>) {

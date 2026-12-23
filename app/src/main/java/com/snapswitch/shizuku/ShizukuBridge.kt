@@ -238,7 +238,7 @@ object ShizukuBridge {
     }
 
     fun prepareZeroAnim(maxHoldMs: Int = 8000) {
-        val svc = getAliveService() ?: return
+        val svc = getFastService() ?: return
         try {
             svc.prepareZeroAnim(maxHoldMs)
         } catch (re: RemoteException) {
@@ -248,7 +248,7 @@ object ShizukuBridge {
     }
 
     fun cancelZeroAnim() {
-        val svc = getAliveService() ?: return
+        val svc = getFastService() ?: return
         try {
             svc.cancelZeroAnim()
         } catch (re: RemoteException) {
@@ -264,7 +264,7 @@ object ShizukuBridge {
         zeroAnim: Boolean,
         restoreDelayMs: Int
     ): Boolean {
-        val svc = getAliveService() ?: return false
+        val svc = getFastService() ?: return false
         return try {
             svc.switchToApp(taskId, componentName, packageName, zeroAnim, restoreDelayMs)
         } catch (re: RemoteException) {
@@ -272,6 +272,19 @@ object ShizukuBridge {
             false
         } catch (t: Throwable) {
             Log.w(TAG, "Shizuku switchToApp failed: ${t.message}")
+            false
+        }
+    }
+
+    fun removeTask(taskId: Int, packageName: String): Boolean {
+        val svc = getFastService() ?: return false
+        return try {
+            svc.removeTask(taskId, packageName)
+        } catch (re: RemoteException) {
+            handleRemoteFailure("removeTask($taskId)", re)
+            false
+        } catch (t: Throwable) {
+            Log.w(TAG, "Shizuku removeTask($taskId) failed: ${t.message}")
             false
         }
     }
@@ -330,6 +343,15 @@ object ShizukuBridge {
     private fun cancelScheduledRebind() {
         rebindScheduled = false
         mainHandler.removeCallbacks(rebindRunnable)
+    }
+
+    private fun getFastService(): ISwitcherService? {
+        val svc = service
+        if (svc != null) return svc
+        if (daemonActive && !rebindScheduled) {
+            ensureBoundIfPermitted()
+        }
+        return null
     }
 
     private fun getAliveService(): ISwitcherService? {

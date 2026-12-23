@@ -51,5 +51,15 @@ class FallbackTaskTracker(
         }
     }
 
+    fun remove(packageName: String) {
+        if (packageName.isBlank()) return
+        synchronized(lock) {
+            mruList.removeAll { it.packageName == packageName }
+            if (currentForegroundPackage == packageName) {
+                currentForegroundPackage = mruList.firstOrNull()?.packageName
+            }
+        }
+    }
+
     fun size(): Int = synchronized(lock) { mruList.size }
 }

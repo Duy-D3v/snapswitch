@@ -198,6 +198,10 @@ class MainActivityLaunchTest {
         hud.updateSelection(6)
         val bitmap = Bitmap.createBitmap(64, 40, Bitmap.Config.RGB_565)
         hud.updateCardThumbnail("com.example.app7", bitmap, animateCrossfade = true)
+        var closedIdx = -1
+        hud.onCardCloseClicked = { closedIdx = it }
+        hud.onCardCloseClicked?.invoke(2)
+        assertEquals(2, closedIdx)
         hud.hide()
         assertFalse(hud.isVisible())
         hud.detach()

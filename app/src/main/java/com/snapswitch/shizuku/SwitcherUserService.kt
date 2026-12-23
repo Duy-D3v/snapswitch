@@ -71,12 +71,14 @@ class SwitcherUserService : ISwitcherService.Stub {
     @Volatile private var atmMoveTaskMethod: Method? = null
     @Volatile private var atmStartFromRecentsMethod: Method? = null
     @Volatile private var atmGetRecentTasksMethod: Method? = null
+    @Volatile private var atmRemoveTaskMethod: Method? = null
     @Volatile private var getTaskSnapshotMethods: List<Pair<Any, Method>> = emptyList()
     @Volatile private var takeTaskSnapshotMethods: List<Pair<Any, Method>> = emptyList()
 
     @Volatile private var amService: Any? = null
     @Volatile private var amMoveTaskMethod: Method? = null
     @Volatile private var amGetRecentTasksMethod: Method? = null
+    @Volatile private var amRemoveTaskMethod: Method? = null
 
     @Volatile private var wmService: Any? = null
     @Volatile private var wmGetAnimScalesMethod: Method? = null
@@ -233,12 +235,14 @@ class SwitcherUserService : ISwitcherService.Stub {
         val pkg = packageName.orEmpty().trim()
         val cmp = componentName.orEmpty().trim()
 
+        // Zero animation scales via fast Binder IPC (~0.3ms) BEFORE task switch — never spawn shell here
         if (zeroAnim) {
-            beginZeroAnimWindow(restoreDelayMs.coerceIn(30, 1500))
+            zeroAnimationsFastViaWm()
         }
 
         // Primary: cached moveTaskToFront via IActivityTaskManager / IActivityManager (~1-4ms)
         if (taskId > 0 && moveTaskToFrontViaBinder(taskId)) {
+            if (zeroAnim) scheduleRestoreWindow(restoreDelayMs.coerceIn(30, 150))
             lastSwitchMethod = "binder:moveTaskToFront"
             lastSwitchMs = SystemClock.elapsedRealtime() - t0
             return true
@@ -246,9 +250,14 @@ class SwitcherUserService : ISwitcherService.Stub {
 
         // Secondary: cached startActivityFromRecents via IActivityTaskManager (~2-8ms)
         if (taskId > 0 && startActivityFromRecentsViaBinder(taskId)) {
+            if (zeroAnim) scheduleRestoreWindow(restoreDelayMs.coerceIn(30, 150))
             lastSwitchMethod = "binder:startFromRecents"
             lastSwitchMs = SystemClock.elapsedRealtime() - t0
             return true
+        }
+
+        if (zeroAnim) {
+            beginZeroAnimWindow(restoreDelayMs.coerceIn(30, 1500))
         }
 
         // Tertiary fallback: cmd activity start-activity -n <component>
@@ -272,6 +281,37 @@ class SwitcherUserService : ISwitcherService.Stub {
 
         lastSwitchMethod = "failed"
         lastSwitchMs = SystemClock.elapsedRealtime() - t0
+        return false
+    }
+
+    override fun removeTask(taskId: Int, packageName: String?): Boolean {
+        val pkg = packageName.orEmpty().trim()
+        if (pkg.isNotBlank() && RecentsParser.isExcludedPackage(pkg, buildExcludedPackages())) {
+            return false
+        }
+        if (taskId > 0) {
+            snapshotByteCache.remove(taskId)
+        }
+
+        // Primary (< 3ms): cached Binder removeTask(taskId)
+        if (taskId > 0) {
+            val atm = atmService
+            val atmMethod = atmRemoveTaskMethod
+            if (atm != null && atmMethod != null && invokeRemoveTask(atm, atmMethod, taskId)) {
+                return true
+            }
+            val am = amService
+            val amMethod = amRemoveTaskMethod
+            if (am != null && amMethod != null && invokeRemoveTask(am, amMethod, taskId)) {
+                return true
+            }
+        }
+
+        // Fallback: force-stop package (only for non-excluded user apps)
+        if (pkg.isNotBlank()) {
+            runShellCommand(arrayOf("am", "force-stop", pkg))
+            return true
+        }
         return false
     }
 
@@ -301,6 +341,7 @@ class SwitcherUserService : ISwitcherService.Stub {
             atmMoveTaskMethod = findMoveTaskToFrontMethod(atm)
             atmStartFromRecentsMethod = findStartActivityFromRecentsMethod(atm)
             atmGetRecentTasksMethod = findGetRecentTasksMethod(atm)
+            atmRemoveTaskMethod = findRemoveTaskMethod(atm)
             collectSnapshotMethods(atm, snapGet, snapTake)
         }
 
@@ -310,6 +351,7 @@ class SwitcherUserService : ISwitcherService.Stub {
             amService = am
             amMoveTaskMethod = findMoveTaskToFrontMethod(am)
             amGetRecentTasksMethod = findGetRecentTasksMethod(am)
+            amRemoveTaskMethod = findRemoveTaskMethod(am)
             collectSnapshotMethods(am, snapGet, snapTake)
         }
 
@@ -456,6 +498,28 @@ class SwitcherUserService : ISwitcherService.Stub {
                 p[0] == Int::class.javaPrimitiveType &&
                 p[1] == Int::class.javaPrimitiveType &&
                 p[2] == Bundle::class.java
+        }
+    }
+
+    private fun findRemoveTaskMethod(service: Any): Method? {
+        return service.javaClass.methods.firstOrNull { m ->
+            m.name == "removeTask" &&
+                m.parameterTypes.size == 1 &&
+                m.parameterTypes[0] == Int::class.javaPrimitiveType
+        }
+    }
+
+    private fun invokeRemoveTask(service: Any, method: Method, taskId: Int): Boolean {
+        return try {
+            val rc = method.invoke(service, taskId)
+            when (rc) {
+                is Boolean -> rc
+                is Int -> rc >= 0
+                else -> true
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "removeTask(taskId=$taskId) threw: ${t.cause?.message ?: t.message}")
+            false
         }
     }
 
@@ -1042,6 +1106,44 @@ class SwitcherUserService : ISwitcherService.Stub {
     // -------------------------------------------------------------------------
     // Zero-Animation Window/Transition Scale Management (Direct IWindowManager)
     // -------------------------------------------------------------------------
+
+    private fun zeroAnimationsFastViaWm() {
+        synchronized(animLock) {
+            restoreFuture?.cancel(false)
+            restoreFuture = null
+            if (animZeroedByUs) return
+            val scales = readAnimationScalesViaWm() ?: return
+            if (scales.size < 2) return
+            if (scales[0] == 0f && scales[1] == 0f) {
+                savedScales = null
+                animZeroedByUs = false
+                animZeroedViaWm = false
+                return
+            }
+            savedScales = scales.copyOf()
+            val zeroed = scales.copyOf()
+            zeroed[0] = 0f
+            zeroed[1] = 0f
+            if (writeAnimationScalesViaWm(zeroed)) {
+                animZeroedByUs = true
+                animZeroedViaWm = true
+            }
+        }
+    }
+
+    private fun scheduleRestoreWindow(restoreDelayMs: Int) {
+        synchronized(animLock) {
+            restoreFuture?.cancel(false)
+            restoreFuture = null
+            if (animZeroedByUs) {
+                restoreFuture = restoreExecutor.schedule(
+                    { restoreAnimationsImmediately() },
+                    restoreDelayMs.toLong(),
+                    TimeUnit.MILLISECONDS
+                )
+            }
+        }
+    }
 
     private fun beginZeroAnimWindow(restoreDelayMs: Int) {
         synchronized(animLock) {

@@ -67,4 +67,21 @@ class ThumbnailCacheTest {
         assertNull(cache.get(2, "com.app.closed"))
         assertNull(cache.getSource(2, "com.app.closed"))
     }
+
+    @Test
+    fun removeEvictsSingleClosedAppAndMetadata() {
+        val cache = ThumbnailCache(maxEntries = 8)
+        val bmpA = Bitmap.createBitmap(16, 16, Bitmap.Config.RGB_565)
+        val bmpB = Bitmap.createBitmap(16, 16, Bitmap.Config.RGB_565)
+
+        cache.put(10, "com.app.keep", bmpA, ThumbnailCache.ThumbSource.SNAPSHOT)
+        cache.put(20, "com.app.close", bmpB, ThumbnailCache.ThumbSource.SNAPSHOT)
+
+        cache.remove("com.app.close")
+
+        assertEquals(1, cache.size())
+        assertNotNull(cache.get(10, "com.app.keep"))
+        assertNull(cache.get(20, "com.app.close"))
+        assertNull(cache.getSource(20, "com.app.close"))
+    }
 }

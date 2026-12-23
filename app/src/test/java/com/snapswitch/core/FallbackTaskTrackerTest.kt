@@ -22,5 +22,9 @@ class FallbackTaskTrackerTest {
         assertEquals("com.android.chrome", recent[0].packageName)
         assertEquals("com.termux", recent[1].packageName)
         assertEquals("md.obsidian", recent[2].packageName)
+
+        tracker.remove("com.android.chrome")
+        assertEquals("com.termux", tracker.currentForegroundPackage)
+        assertEquals(2, tracker.size())
     }
 }

@@ -165,23 +165,27 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
 
     private val refreshRecentsRunnable = Runnable {
         recentsExecutor.execute {
-            val fresh = fetchRecentsBlocking(prefs.maxApps)
-            warmRecentsCache = fresh
-            thumbnailCache.retainPackages(fresh.mapTo(HashSet(fresh.size * 2)) { it.packageName })
-            updatePerfTelemetry(switchMs = null, mode = null, recentsCount = fresh.size)
-            if (fresh.isNotEmpty() &&
-                prefs.thumbnailsEnabled &&
-                !hudController.isVisible() &&
-                ShizukuBridge.getStatus() == ShizukuBridge.Status.CONNECTED
-            ) {
-                // Event-driven warmup for top missing background tasks (not a polling loop)
-                fetchSnapshotsForTasksAsync(
-                    tasks = fresh.take(WARMUP_SNAPSHOT_COUNT),
-                    sessionId = hudSessionId.get(),
-                    priorityIndex = 0,
-                    requireVisibleHud = false,
-                    logHitRate = false
-                )
+            try {
+                val fresh = fetchRecentsBlocking(prefs.maxApps)
+                warmRecentsCache = fresh
+                thumbnailCache.retainPackages(fresh.mapTo(HashSet(fresh.size * 2)) { it.packageName })
+                updatePerfTelemetry(switchMs = null, mode = null, recentsCount = fresh.size)
+                if (fresh.isNotEmpty() &&
+                    prefs.thumbnailsEnabled &&
+                    !hudController.isVisible() &&
+                    ShizukuBridge.getStatus() == ShizukuBridge.Status.CONNECTED
+                ) {
+                    // Event-driven warmup for top missing background tasks (not a polling loop)
+                    fetchSnapshotsForTasksAsync(
+                        tasks = fresh.take(WARMUP_SNAPSHOT_COUNT),
+                        sessionId = hudSessionId.get(),
+                        priorityIndex = 0,
+                        requireVisibleHud = false,
+                        logHitRate = false
+                    )
+                }
+            } catch (t: Throwable) {
+                Log.e(VERIFY_TAG, "refreshRecentsRunnable guard caught: ${t.message}", t)
             }
         }
     }
@@ -266,6 +270,7 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
         ).also {
             it.onPageNavigated = { targetIndex -> handlePageNavigated(targetIndex) }
             it.onCardHovered = { targetIndex -> handleCardHover(targetIndex) }
+            it.onCardCloseClicked = { targetIndex -> handleCardClose(targetIndex) }
         }
         hudController.attach()
 
@@ -328,47 +333,60 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (!::hudController.isInitialized || !::prefs.isInitialized) return
         if (event == null || event.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return
-        val pkg = event.packageName?.toString()?.takeIf { it.isNotBlank() } ?: return
-        val cls = event.className?.toString()
+        try {
+            val pkg = event.packageName?.toString()?.takeIf { it.isNotBlank() } ?: return
+            val cls = event.className?.toString()
 
-        if (hudController.isVisible()) {
-            cancelPendingCaptures()
-            return
-        }
-
-        // Non-app system surfaces (Home, App Drawer, Recents, SystemUI, SnapSwitch, non-launchable daemons)
-        if (isNonAppWindow(pkg, cls)) {
-            activeForegroundPackage = pkg
-            isNonAppWindowActive = true
-            cancelPendingCaptures()
-            return
-        }
-
-        // Transient overlays (IME, Toast, VolumeDialog, PopupWindow): abort pending capture without clobbering fg app
-        if (isLikelySystemOverlay(pkg, cls)) {
-            cancelPendingCaptures()
-            return
-        }
-
-        activeForegroundPackage = pkg
-        isNonAppWindowActive = false
-        fallbackTracker.recordForeground(pkg, cls)
-        scheduleRecentsWarmup(RECENTS_WARMUP_DEBOUNCE_MS)
-
-        if (prefs.thumbnailsEnabled) {
-            if (pkg != pendingCapturePackage || !capturePending) {
-                pendingCapturePackage = pkg
-                pendingRetryPackage = null
-                capturePending = true
-                mainHandler.removeCallbacks(captureRunnable)
-                mainHandler.removeCallbacks(captureRetryRunnable)
-                mainHandler.postDelayed(captureRunnable, SCREENSHOT_DEBOUNCE_MS)
+            if (hudController.isVisible()) {
+                cancelPendingCaptures()
+                return
             }
+
+            // Non-app system surfaces (Home, App Drawer, Recents, SystemUI, SnapSwitch, non-launchable daemons)
+            if (isNonAppWindow(pkg, cls)) {
+                activeForegroundPackage = pkg
+                isNonAppWindowActive = true
+                cancelPendingCaptures()
+                return
+            }
+
+            // Transient overlays (IME, Toast, VolumeDialog, PopupWindow): abort pending capture without clobbering fg app
+            if (isLikelySystemOverlay(pkg, cls)) {
+                cancelPendingCaptures()
+                return
+            }
+
+            activeForegroundPackage = pkg
+            isNonAppWindowActive = false
+            fallbackTracker.recordForeground(pkg, cls)
+            scheduleRecentsWarmup(RECENTS_WARMUP_DEBOUNCE_MS)
+
+            if (prefs.thumbnailsEnabled) {
+                if (pkg != pendingCapturePackage || !capturePending) {
+                    pendingCapturePackage = pkg
+                    pendingRetryPackage = null
+                    capturePending = true
+                    mainHandler.removeCallbacks(captureRunnable)
+                    mainHandler.removeCallbacks(captureRetryRunnable)
+                    mainHandler.postDelayed(captureRunnable, SCREENSHOT_DEBOUNCE_MS)
+                }
+            }
+        } catch (t: Throwable) {
+            Log.e(VERIFY_TAG, "onAccessibilityEvent guard caught: ${t.message}", t)
         }
     }
 
     override fun onKeyEvent(event: KeyEvent?): Boolean {
         if (event == null || !::hudController.isInitialized || !::prefs.isInitialized) return false
+        return try {
+            handleKeyEventInternal(event)
+        } catch (t: Throwable) {
+            Log.e(VERIFY_TAG, "onKeyEvent guard caught: ${t.message}", t)
+            false
+        }
+    }
+
+    private fun handleKeyEventInternal(event: KeyEvent): Boolean {
 
         val action = when (event.action) {
             KeyEvent.ACTION_DOWN -> CycleStateMachine.ACTION_DOWN
@@ -459,6 +477,20 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
         if (::prefs.isInitialized && prefs.zeroAnimSwitch) {
             switchExecutor.execute { ShizukuBridge.cancelZeroAnim() }
         }
+    }
+
+    override fun onUnbind(intent: Intent?): Boolean {
+        try {
+            stateMachine.resetAll()
+            cancelPendingCaptures()
+            hudSessionId.incrementAndGet()
+            if (::hudController.isInitialized) {
+                hudController.hide()
+            }
+        } catch (t: Throwable) {
+            Log.e(VERIFY_TAG, "onUnbind guard caught: ${t.message}", t)
+        }
+        return super.onUnbind(intent)
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
@@ -652,6 +684,45 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
         hudController.updateSelectionFromHover(index)
     }
 
+    private fun handleCardClose(index: Int) {
+        if (!hudController.isVisible() || index !in activeTasks.indices) return
+        val task = activeTasks[index]
+        val remaining = activeTasks.toMutableList().apply { removeAt(index) }
+        activeTasks = remaining
+        warmRecentsCache = warmRecentsCache.filterNot { it.packageName == task.packageName }
+        fallbackTracker.remove(task.packageName)
+        thumbnailCache.remove(task.packageName)
+
+        recentsExecutor.execute {
+            try {
+                val ok = ShizukuBridge.removeTask(task.taskId, task.packageName)
+                Log.i(VERIFY_TAG, "closeTask pkg=${task.packageName} taskId=${task.taskId} ok=$ok")
+            } catch (t: Throwable) {
+                Log.w(VERIFY_TAG, "closeTask failed pkg=${task.packageName}: ${t.message}")
+            }
+        }
+
+        if (remaining.isEmpty()) {
+            hudSessionId.incrementAndGet()
+            stateMachine.onExternalDismiss()
+            hudController.hide()
+            if (prefs.zeroAnimSwitch) {
+                switchExecutor.execute { ShizukuBridge.cancelZeroAnim() }
+            }
+            updatePerfTelemetry(switchMs = null, mode = null, recentsCount = 0)
+            return
+        }
+
+        val nextIdx = index.coerceAtMost(remaining.lastIndex)
+        if (stateMachine.isHudVisible) {
+            stateMachine.updateItemCount(remaining.size)
+            stateMachine.setSelectedIndex(nextIdx)
+        }
+        hudController.show(remaining, nextIdx, prefs.thumbnailsEnabled)
+        stateMachine.setColumnsPerRow(hudController.getColumnsPerRow())
+        updatePerfTelemetry(switchMs = null, mode = null, recentsCount = remaining.size)
+    }
+
     private fun handleCardClick(index: Int) {
         hudSessionId.incrementAndGet()
         val action = stateMachine.onCardClicked(index)
@@ -770,23 +841,27 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
     private fun performSwitchAsync(task: RecentTaskInfo) {
         val tDispatch = SystemClock.elapsedRealtime()
         switchExecutor.execute {
-            val switchedViaShizuku = ShizukuBridge.switchToApp(
-                taskId = task.taskId,
-                componentName = task.componentName,
-                packageName = task.packageName,
-                zeroAnim = prefs.zeroAnimSwitch,
-                restoreDelayMs = prefs.restoreDelayMs
-            )
+            try {
+                val switchedViaShizuku = ShizukuBridge.switchToApp(
+                    taskId = task.taskId,
+                    componentName = task.componentName,
+                    packageName = task.packageName,
+                    zeroAnim = prefs.zeroAnimSwitch,
+                    restoreDelayMs = SnapSwitchPrefs.OPTIMAL_RESTORE_DELAY_MS
+                )
 
-            val mode = if (switchedViaShizuku) {
-                "shizuku"
-            } else {
-                fallbackSwitchToApp(task.packageName)
-                "fallback"
+                val mode = if (switchedViaShizuku) {
+                    "shizuku"
+                } else {
+                    fallbackSwitchToApp(task.packageName)
+                    "fallback"
+                }
+
+                val elapsedMs = SystemClock.elapsedRealtime() - tDispatch
+                updatePerfTelemetry(switchMs = elapsedMs, mode = mode, recentsCount = warmRecentsCache.size)
+            } catch (t: Throwable) {
+                Log.e(VERIFY_TAG, "performSwitchAsync guard caught: ${t.message}", t)
             }
-
-            val elapsedMs = SystemClock.elapsedRealtime() - tDispatch
-            updatePerfTelemetry(switchMs = elapsedMs, mode = mode, recentsCount = warmRecentsCache.size)
         }
     }
 
