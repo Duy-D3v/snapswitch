@@ -101,6 +101,12 @@ class MainActivityLaunchTest {
 
         controller.destroy()
         assertFalse(KeepAliveService.isRunning)
+
+        // Regression check: KeepAliveService.start() must use safe startService() (never startForegroundService())
+        KeepAliveService.start(app)
+        val started = org.robolectric.Shadows.shadowOf(app).nextStartedService
+        assertNotNull("KeepAliveService.start() should dispatch startService intent", started)
+        assertEquals(KeepAliveService::class.java.name, started.component?.className)
     }
 
     @Test

@@ -43,16 +43,11 @@ class KeepAliveService : Service() {
             ensureSilentChannel()
             val notification = buildSilentNotification()
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                try {
-                    startForeground(
-                        NOTIFICATION_ID,
-                        notification,
-                        ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
-                    )
-                } catch (typeErr: Throwable) {
-                    Log.w(SnapSwitchAccessibilityService.VERIFY_TAG, "Typed FGS fallback: ${typeErr.message}")
-                    startForeground(NOTIFICATION_ID, notification)
-                }
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                )
             } else {
                 startForeground(NOTIFICATION_ID, notification)
             }
@@ -77,7 +72,7 @@ class KeepAliveService : Service() {
             return START_NOT_STICKY
         }
 
-        return START_STICKY
+        return START_NOT_STICKY
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
@@ -149,9 +144,12 @@ class KeepAliveService : Service() {
             try {
                 val appCtx = context.applicationContext
                 val intent = Intent(appCtx, KeepAliveService::class.java)
-                appCtx.startForegroundService(intent)
+                // Always use startService() (never startForegroundService()) so Android 15–17
+                // never arm a fatal ForegroundServiceDidNotStartInTimeException timer if the OS
+                // blocks background FGS promotion. onStartCommand() promotes immediately via startForeground().
+                appCtx.startService(intent)
             } catch (t: Throwable) {
-                Log.w(SnapSwitchAccessibilityService.VERIFY_TAG, "KeepAliveService.start failed: ${t.message}")
+                Log.w(SnapSwitchAccessibilityService.VERIFY_TAG, "KeepAliveService.start skipped: ${t.message}")
             }
         }
 

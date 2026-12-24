@@ -3,6 +3,7 @@ package com.snapswitch.service
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.os.Build
 import android.util.Log
 import com.snapswitch.core.AccessibilityHealer
 import com.snapswitch.core.SnapSwitchPrefs
@@ -39,7 +40,10 @@ class BootAndHealReceiver : BroadcastReceiver() {
                         )
                     }
                 }
-                if (prefs.keepAliveEnabled && !KeepAliveService.isRunning) {
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.VANILLA_ICE_CREAM &&
+                    prefs.keepAliveEnabled &&
+                    !KeepAliveService.isRunning
+                ) {
                     KeepAliveService.start(ctx)
                 }
             } catch (t: Throwable) {
