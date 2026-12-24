@@ -186,6 +186,9 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
     @Volatile
     private var pendingPreWarmPackage: String? = null
     private var capturePending: Boolean = false
+    private val captureEpoch = AtomicLong(0L)
+    @Volatile
+    private var lastHudHiddenElapsedMs: Long = 0L
     private var receiverRegistered: Boolean = false
     private val persistenceHardened = AtomicBoolean(false)
 
@@ -281,7 +284,7 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
                     cancelPendingPreWarm()
                     cancelPendingHudReveal()
                     hudSessionId.incrementAndGet()
-                    hudController.hide()
+                    hideHudNow()
                     if (prefs.zeroAnimSwitch) {
                         switchExecutor.execute { ShizukuBridge.cancelZeroAnim() }
                     }
@@ -353,7 +356,10 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
         }
 
         metadataCache = AppMetadataCache(this, maxEntries = 48)
-        thumbnailCache.attachDiskCache(File(cacheDir, "thumbs"))
+        thumbnailCache.attachDiskCache(
+            dir = File(cacheDir, "thumbs_v2"),
+            legacyDirToPurge = File(cacheDir, "thumbs")
+        )
         hudController = HudOverlayController(
             context = this,
             metadataCache = metadataCache,
@@ -447,7 +453,7 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
                 mainHandler.removeCallbacks(refreshRecentsRunnable)
                 lastRealForegroundPackage = null
                 hudSessionId.incrementAndGet()
-                hudController.hide()
+                hideHudNow()
                 ShizukuBridge.setDaemonActive(false)
                 ShizukuBridge.unbind()
                 thumbnailCache.trimToSize(0)
@@ -514,6 +520,7 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
             lastRealForegroundPackage = pkg
             activeForegroundPackage = pkg
             isNonAppWindowActive = false
+            captureEpoch.incrementAndGet()
             fallbackTracker.recordForeground(pkg, cls)
             scheduleRecentsWarmup(RECENTS_WARMUP_DEBOUNCE_MS)
 
@@ -525,7 +532,9 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
                 schedulePreWarmSnapshot(prevPkg)
             }
 
-            if (prefs.thumbnailsEnabled) {
+            // Only run full-screen takeScreenshot() fallback when Shizuku TaskSnapshot IPC is unavailable.
+            // When Shizuku is connected, TaskSnapshot provides clean per-window surfaces with zero wallpaper leaks.
+            if (prefs.thumbnailsEnabled && ShizukuBridge.getStatus() != ShizukuBridge.Status.CONNECTED) {
                 if (pkg != pendingCapturePackage || !capturePending) {
                     pendingCapturePackage = pkg
                     pendingRetryPackage = null
@@ -534,6 +543,8 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
                     mainHandler.removeCallbacks(captureRetryRunnable)
                     mainHandler.postDelayed(captureRunnable, SCREENSHOT_DEBOUNCE_MS)
                 }
+            } else if (capturePending) {
+                cancelPendingCaptures()
             }
         } catch (t: Throwable) {
             Log.e(VERIFY_TAG, "onAccessibilityEvent guard caught: ${t.message}", t)
@@ -642,13 +653,13 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
                     // Dispatch switch on MAX_PRIORITY executor FIRST so Binder IPC runs in parallel with HUD hide
                     performSwitchAsync(task)
                 }
-                hudController.hide()
+                hideHudNow()
             }
 
             CycleStateMachine.Action.CancelHud -> {
                 cancelPendingHudReveal()
                 hudSessionId.incrementAndGet()
-                hudController.hide()
+                hideHudNow()
                 if (prefs.zeroAnimSwitch) {
                     switchExecutor.execute { ShizukuBridge.cancelZeroAnim() }
                 }
@@ -659,9 +670,18 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
     }
 
     private fun showHudNow(tasks: List<RecentTaskInfo>, selectedIndex: Int) {
+        captureEpoch.incrementAndGet()
         cancelPendingPreWarm()
         hudController.show(tasks, selectedIndex, prefs.thumbnailsEnabled)
         stateMachine.setColumnsPerRow(hudController.getColumnsPerRow())
+    }
+
+    private fun hideHudNow() {
+        lastHudHiddenElapsedMs = SystemClock.elapsedRealtime()
+        captureEpoch.incrementAndGet()
+        if (::hudController.isInitialized) {
+            hudController.hide()
+        }
     }
 
     private fun cancelPendingHudReveal() {
@@ -673,9 +693,7 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
         stateMachine.resetAll()
         cancelPendingHudReveal()
         hudSessionId.incrementAndGet()
-        if (::hudController.isInitialized) {
-            hudController.hide()
-        }
+        hideHudNow()
         if (::prefs.isInitialized && prefs.zeroAnimSwitch) {
             switchExecutor.execute { ShizukuBridge.cancelZeroAnim() }
         }
@@ -688,9 +706,7 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
             cancelPendingPreWarm()
             cancelPendingHudReveal()
             hudSessionId.incrementAndGet()
-            if (::hudController.isInitialized) {
-                hudController.hide()
-            }
+            hideHudNow()
         } catch (t: Throwable) {
             Log.e(VERIFY_TAG, "onUnbind guard caught: ${t.message}", t)
         }
@@ -797,6 +813,7 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
             val sessionId = hudSessionId.incrementAndGet()
 
             mainHandler.post {
+                captureEpoch.incrementAndGet()
                 cancelPendingPreWarm()
                 hudController.show(tasks, initial, prefs.thumbnailsEnabled)
                 stateMachine.setColumnsPerRow(hudController.getColumnsPerRow())
@@ -929,7 +946,7 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
         if (remaining.isEmpty()) {
             hudSessionId.incrementAndGet()
             stateMachine.onExternalDismiss()
-            hudController.hide()
+            hideHudNow()
             if (prefs.zeroAnimSwitch) {
                 switchExecutor.execute { ShizukuBridge.cancelZeroAnim() }
             }
@@ -956,13 +973,13 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
                 performSwitchAsync(task)
             }
         }
-        hudController.hide()
+        hideHudNow()
     }
 
     private fun handleOutsideTap() {
         hudSessionId.incrementAndGet()
         stateMachine.onExternalDismiss()
-        hudController.hide()
+        hideHudNow()
         if (prefs.zeroAnimSwitch) {
             switchExecutor.execute { ShizukuBridge.cancelZeroAnim() }
         }
@@ -1144,6 +1161,7 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
     }
 
     private fun cancelPendingCaptures() {
+        captureEpoch.incrementAndGet()
         capturePending = false
         pendingCapturePackage = null
         pendingRetryPackage = null
@@ -1395,13 +1413,17 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
 
     private fun captureThumbnailForPackage(targetPkg: String, retryCount: Int) {
         if (!prefs.thumbnailsEnabled ||
+            ShizukuBridge.getStatus() == ShizukuBridge.Status.CONNECTED ||
             hudController.isVisible() ||
             isNonAppWindowActive ||
-            activeForegroundPackage != targetPkg
+            activeForegroundPackage != targetPkg ||
+            (lastHudHiddenElapsedMs > 0L &&
+                (SystemClock.elapsedRealtime() - lastHudHiddenElapsedMs) < POST_HUD_SCREENSHOT_COOLDOWN_MS)
         ) {
             return
         }
         if (!isCapturingScreenshot.compareAndSet(false, true)) return
+        val expectedEpoch = captureEpoch.get()
 
         try {
             takeScreenshot(
@@ -1410,8 +1432,10 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
                 object : TakeScreenshotCallback {
                     override fun onSuccess(screenshot: ScreenshotResult) {
                         try {
-                            // Double-check state AFTER capture before decoding or caching
+                            // Double-check epoch and foreground state AFTER capture before decoding or caching
                             if (!prefs.thumbnailsEnabled ||
+                                captureEpoch.get() != expectedEpoch ||
+                                ShizukuBridge.getStatus() == ShizukuBridge.Status.CONNECTED ||
                                 hudController.isVisible() ||
                                 isNonAppWindowActive ||
                                 activeForegroundPackage != targetPkg
@@ -1428,6 +1452,8 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
                             )
                             if (bmp != null &&
                                 prefs.thumbnailsEnabled &&
+                                captureEpoch.get() == expectedEpoch &&
+                                ShizukuBridge.getStatus() != ShizukuBridge.Status.CONNECTED &&
                                 !hudController.isVisible() &&
                                 !isNonAppWindowActive &&
                                 activeForegroundPackage == targetPkg
@@ -1582,7 +1608,8 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
         const val EXTRA_MODE = "mode"
         const val EXTRA_VERIFY = "verify"
 
-        private const val SCREENSHOT_DEBOUNCE_MS = 300L
+        private const val SCREENSHOT_DEBOUNCE_MS = 550L
+        private const val POST_HUD_SCREENSHOT_COOLDOWN_MS = 1500L
         private const val SCREENSHOT_RETRY_DELAY_MS = 1100L
         private const val PRE_WARM_SNAPSHOT_DEBOUNCE_MS = 200L
         private const val RECENTS_WARMUP_DEBOUNCE_MS = 100L

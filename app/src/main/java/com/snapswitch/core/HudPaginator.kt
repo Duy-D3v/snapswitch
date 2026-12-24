@@ -91,4 +91,9 @@ object HudPaginator {
     fun shouldAnimatePageChange(previousPage: Int, targetPage: Int): Boolean {
         return previousPage >= 0 && targetPage >= 0 && previousPage != targetPage
     }
+
+    fun shouldFitCenterThumbnail(bitmapWidth: Int, bitmapHeight: Int): Boolean {
+        if (bitmapWidth <= 0 || bitmapHeight <= 0) return false
+        return (bitmapWidth.toFloat() / bitmapHeight.toFloat()) < 1.15f
+    }
 }

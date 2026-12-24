@@ -53,7 +53,21 @@ class ThumbnailCache(val maxEntries: Int = MAX_ENTRIES) {
     @Volatile
     private var diskCacheDir: File? = null
 
-    fun attachDiskCache(dir: File) {
+    fun attachDiskCache(dir: File, legacyDirToPurge: File? = null) {
+        if (legacyDirToPurge != null) {
+            try {
+                val isSame = legacyDirToPurge.absolutePath == dir.absolutePath ||
+                    try {
+                        legacyDirToPurge.canonicalPath == dir.canonicalPath
+                    } catch (_: Throwable) {
+                        false
+                    }
+                if (!isSame && legacyDirToPurge.exists()) {
+                    legacyDirToPurge.deleteRecursively()
+                }
+            } catch (_: Throwable) {
+            }
+        }
         try {
             if (!dir.exists()) dir.mkdirs()
             diskCacheDir = if (dir.isDirectory) dir else null
@@ -436,79 +450,109 @@ class ThumbnailCache(val maxEntries: Int = MAX_ENTRIES) {
             val (dstW, dstH) = computeTargetDimensions(srcW, srcH, maxWidth, maxHeight)
 
             return synchronized(gpuLock) {
-                var image: Image? = null
-                var node: RenderNode? = null
-                try {
-                    var renderer = gpuRenderer
-                    var renderNode = gpuRenderNode
-                    if (renderer == null || renderNode == null) {
-                        releaseGpuResourcesLocked()
-                        val newNode = RenderNode("SnapSwitchThumbReadback")
-                        val newRenderer = HardwareRenderer()
-                        gpuRenderNode = newNode
-                        gpuRenderer = newRenderer
-                        newRenderer.setContentRoot(newNode)
-                        renderNode = newNode
-                        renderer = newRenderer
-                    }
+                renderHardwareBitmapOnceLocked(hwBitmap, srcW, srcH, dstW, dstH)?.let { return@synchronized it }
+                // Retry once on a fresh HardwareRenderer + ImageReader after releasing stale GPU surface state
+                releaseGpuResourcesLocked()
+                renderHardwareBitmapOnceLocked(hwBitmap, srcW, srcH, dstW, dstH)
+            }
+        }
 
-                    var reader = gpuReader
-                    if (reader == null || gpuWidth != dstW || gpuHeight != dstH) {
-                        try {
-                            reader?.close()
-                        } catch (_: Throwable) {
-                        }
-                        recycleScratchLocked()
-                        val newReader = ImageReader.newInstance(
-                            dstW,
-                            dstH,
-                            PixelFormat.RGBA_8888,
-                            2,
-                            HardwareBuffer.USAGE_GPU_COLOR_OUTPUT or HardwareBuffer.USAGE_CPU_READ_OFTEN
-                        )
-                        gpuReader = newReader
-                        gpuWidth = dstW
-                        gpuHeight = dstH
-                        renderer.setSurface(newReader.surface)
-                        reader = newReader
-                    }
-
-                    node = renderNode
-                    renderNode.setPosition(0, 0, dstW, dstH)
-                    val canvas = renderNode.beginRecording(dstW, dstH)
-                    try {
-                        canvas.drawBitmap(
-                            hwBitmap,
-                            Rect(0, 0, srcW, srcH),
-                            Rect(0, 0, dstW, dstH),
-                            THUMB_PAINT
-                        )
-                    } finally {
-                        renderNode.endRecording()
-                    }
-
-                    renderer.createRenderRequest()
-                        .setWaitForPresent(true)
-                        .syncAndDraw()
-
-                    image = reader.acquireLatestImage()
-                    if (image == null) {
-                        null
-                    } else {
-                        convertImageToRgb565Locked(image, dstW, dstH)
-                    }
-                } catch (_: Throwable) {
+        private fun renderHardwareBitmapOnceLocked(
+            hwBitmap: Bitmap,
+            srcW: Int,
+            srcH: Int,
+            dstW: Int,
+            dstH: Int
+        ): Bitmap? {
+            var image: Image? = null
+            var node: RenderNode? = null
+            return try {
+                var renderer = gpuRenderer
+                var renderNode = gpuRenderNode
+                if (renderer == null || renderNode == null) {
                     releaseGpuResourcesLocked()
-                    null
+                    val newNode = RenderNode("SnapSwitchThumbReadback")
+                    val newRenderer = HardwareRenderer()
+                    gpuRenderNode = newNode
+                    gpuRenderer = newRenderer
+                    newRenderer.setContentRoot(newNode)
+                    renderNode = newNode
+                    renderer = newRenderer
+                }
+
+                var reader = gpuReader
+                if (reader == null || gpuWidth != dstW || gpuHeight != dstH) {
+                    // Detach the old ImageReader surface BEFORE closing it to prevent surface corruption
+                    try {
+                        renderer.setSurface(null)
+                    } catch (_: Throwable) {
+                    }
+                    try {
+                        reader?.close()
+                    } catch (_: Throwable) {
+                    }
+                    recycleScratchLocked()
+                    val newReader = ImageReader.newInstance(
+                        dstW,
+                        dstH,
+                        PixelFormat.RGBA_8888,
+                        2,
+                        HardwareBuffer.USAGE_GPU_COLOR_OUTPUT or HardwareBuffer.USAGE_CPU_READ_OFTEN
+                    )
+                    gpuReader = newReader
+                    gpuWidth = dstW
+                    gpuHeight = dstH
+                    renderer.setSurface(newReader.surface)
+                    reader = newReader
+                } else {
+                    // Drain any stale queued frame left behind by a previous render request
+                    try {
+                        reader.acquireLatestImage()?.close()
+                    } catch (_: Throwable) {
+                    }
+                }
+
+                node = renderNode
+                renderNode.setPosition(0, 0, dstW, dstH)
+                val canvas = renderNode.beginRecording(dstW, dstH)
+                try {
+                    canvas.drawBitmap(
+                        hwBitmap,
+                        Rect(0, 0, srcW, srcH),
+                        Rect(0, 0, dstW, dstH),
+                        THUMB_PAINT
+                    )
                 } finally {
-                    try {
-                        node?.discardDisplayList()
-                    } catch (_: Throwable) {
-                    }
-                    try {
-                        image?.close()
-                    } catch (_: Throwable) {
-                    }
+                    renderNode.endRecording()
+                }
+
+                val syncResult = renderer.createRenderRequest()
+                    .setWaitForPresent(true)
+                    .syncAndDraw()
+                if (syncResult == HardwareRenderer.SYNC_LOST_SURFACE_REWARD_IF_FOUND ||
+                    syncResult == HardwareRenderer.SYNC_CONTEXT_IS_STOPPED
+                ) {
+                    releaseGpuResourcesLocked()
+                    return null
+                }
+
+                image = reader.acquireLatestImage()
+                if (image == null) {
+                    null
+                } else {
+                    convertImageToRgb565Locked(image, dstW, dstH)
+                }
+            } catch (_: Throwable) {
+                releaseGpuResourcesLocked()
+                null
+            } finally {
+                try {
+                    node?.discardDisplayList()
+                } catch (_: Throwable) {
+                }
+                try {
+                    image?.close()
+                } catch (_: Throwable) {
                 }
             }
         }

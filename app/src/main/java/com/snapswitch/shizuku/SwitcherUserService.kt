@@ -187,6 +187,12 @@ class SwitcherUserService : ISwitcherService.Stub {
             return null
         }
 
+        if (isSnapshotTranslucent(snapshot)) {
+            closeSnapshotBufferQuietly(snapshot)
+            snapshotMisses.incrementAndGet()
+            return null
+        }
+
         val snapId = invokeLongGetter(snapshot, "getId") ?: -1L
         val captureTime = invokeLongGetter(snapshot, "getCaptureTime") ?: -1L
 
@@ -232,6 +238,11 @@ class SwitcherUserService : ISwitcherService.Stub {
         }
         val snapshot = fetchTaskSnapshotObject(taskId)
         if (snapshot == null) {
+            snapshotMisses.incrementAndGet()
+            return null
+        }
+        if (isSnapshotTranslucent(snapshot)) {
+            closeSnapshotBufferQuietly(snapshot)
             snapshotMisses.incrementAndGet()
             return null
         }
@@ -772,6 +783,28 @@ class SwitcherUserService : ISwitcherService.Stub {
             extractHardwareBuffer(snapshot)?.close()
         } catch (_: Throwable) {
         }
+    }
+
+    @SuppressLint("PrivateApi", "BlockedPrivateApi")
+    private fun isSnapshotTranslucent(snapshot: Any): Boolean {
+        try {
+            val method = snapshot.javaClass.getMethod("isTranslucent")
+            val result = method.invoke(snapshot)
+            if (result is Boolean) return result
+        } catch (_: Throwable) {
+        }
+        var cls: Class<*>? = snapshot.javaClass
+        while (cls != null && cls != Any::class.java) {
+            try {
+                val field = cls.getDeclaredField("mIsTranslucent")
+                field.isAccessible = true
+                val value = field.get(snapshot)
+                if (value is Boolean) return value
+            } catch (_: Throwable) {
+            }
+            cls = cls.superclass
+        }
+        return false
     }
 
     private fun encodeSnapshotToJpeg(snapshot: Any, maxWidth: Int, maxHeight: Int): ByteArray? {

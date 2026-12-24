@@ -154,4 +154,33 @@ class ThumbnailCacheTest {
         ThumbnailCache.releaseGpuResources()
         ThumbnailCache.releaseGpuResources()
     }
+
+    @Test
+    fun attachDiskCachePurgesLegacyDirectorySafely() {
+        val root = Files.createTempDirectory("snapswitch-thumbs-migrate").toFile()
+        try {
+            val legacyDir = root.resolve("thumbs").apply { mkdirs() }
+            val poisonedFile = legacyDir.resolve("com.google.android.googlequicksearchbox.jpg")
+            poisonedFile.writeBytes(byteArrayOf(1, 2, 3))
+            assertTrue(poisonedFile.exists())
+
+            val newDir = root.resolve("thumbs_v2")
+            val cache = ThumbnailCache(maxEntries = 8)
+            cache.attachDiskCache(newDir, legacyDirToPurge = legacyDir)
+
+            assertFalse("Legacy directory must be purged", legacyDir.exists())
+            assertTrue("New cache directory must be created", newDir.isDirectory)
+
+            // Same directory must never delete itself
+            val keepFile = newDir.resolve("com.example.keep.jpg").apply { writeBytes(byteArrayOf(4, 5)) }
+            cache.attachDiskCache(newDir, legacyDirToPurge = newDir)
+            assertTrue("Passing same dir must keep files intact", keepFile.isFile)
+
+            // Missing legacy directory must not throw
+            cache.attachDiskCache(newDir, legacyDirToPurge = root.resolve("missing"))
+            assertTrue(keepFile.isFile)
+        } finally {
+            root.deleteRecursively()
+        }
+    }
 }

@@ -429,6 +429,7 @@ class HudOverlayController(
                     slot.boundBitmap = thumb
                     slot.thumbView.animate().cancel()
                     if (thumb != null && !thumb.isRecycled) {
+                        applyThumbScaleType(slot.thumbView, thumb)
                         slot.thumbView.setImageBitmap(thumb)
                         slot.thumbView.alpha = if (i == selectedIndex) 1.0f else UNSELECTED_THUMB_ALPHA
                         slot.thumbView.visibility = View.VISIBLE
@@ -541,6 +542,7 @@ class HudOverlayController(
 
                     slot.thumbView.animate().cancel()
                     if (thumb != null && !thumb.isRecycled) {
+                        applyThumbScaleType(slot.thumbView, thumb)
                         slot.thumbView.setImageBitmap(thumb)
                         slot.thumbView.alpha = if (i == selectedIndex) 1.0f else UNSELECTED_THUMB_ALPHA
                         slot.thumbView.visibility = View.VISIBLE
@@ -689,6 +691,7 @@ class HudOverlayController(
 
             slot.boundBitmap = bitmap
             slot.thumbView.animate().cancel()
+            applyThumbScaleType(slot.thumbView, bitmap)
             slot.thumbView.setImageBitmap(bitmap)
             slot.thumbView.visibility = View.VISIBLE
             slot.fallbackIconView.visibility = View.GONE
@@ -749,7 +752,7 @@ class HudOverlayController(
         slot.root.background = if (isSelected) slot.selectedBg else slot.normalBg
         slot.labelView.setTextColor(if (isSelected) COLOR_TEXT_PRIMARY else COLOR_TEXT_SECONDARY)
         slot.footer.alpha = if (isSelected) 1.0f else 0.88f
-        slot.closeBtn.alpha = if (isSelected) 1.0f else 0.55f
+        slot.closeBtn.alpha = if (isSelected) 1.0f else UNSELECTED_CLOSE_ALPHA
         if (!isSelected) {
             slot.closeBtn.background = slot.closeNormalBg
         }
@@ -1122,7 +1125,7 @@ class HudOverlayController(
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             includeFontPadding = false
             background = closeNormalBg
-            alpha = 0.55f
+            alpha = UNSELECTED_CLOSE_ALPHA
             isClickable = true
             isFocusable = false
             contentDescription = "Close app"
@@ -1237,13 +1240,24 @@ class HudOverlayController(
                 }
                 MotionEvent.ACTION_HOVER_EXIT -> {
                     closeBtn.background = closeNormalBg
-                    closeBtn.alpha = if (slot.boundIndex == currentSelectedIndex) 1.0f else 0.55f
+                    closeBtn.alpha = if (slot.boundIndex == currentSelectedIndex) 1.0f else UNSELECTED_CLOSE_ALPHA
                     true
                 }
                 else -> false
             }
         }
         return slot
+    }
+
+    private fun applyThumbScaleType(thumbView: ImageView, bitmap: Bitmap) {
+        val desired = if (HudPaginator.shouldFitCenterThumbnail(bitmap.width, bitmap.height)) {
+            ImageView.ScaleType.FIT_CENTER
+        } else {
+            ImageView.ScaleType.CENTER_CROP
+        }
+        if (thumbView.scaleType != desired) {
+            thumbView.scaleType = desired
+        }
     }
 
     private fun dp(value: Int): Int = (value * density).roundToInt()
@@ -1257,6 +1271,7 @@ class HudOverlayController(
         private const val CARD_PAD_DP = 6
         private const val CARD_FOOTER_AND_PAD_DP = 46
         private const val UNSELECTED_THUMB_ALPHA = 0.88f
+        private const val UNSELECTED_CLOSE_ALPHA = 0.82f
         private const val PAGE_SLIDE_DURATION_MS = 130L
         private const val ENTRANCE_DURATION_MS = 90L
         private const val CROSSFADE_DURATION_MS = 60L
@@ -1275,8 +1290,8 @@ class HudOverlayController(
         private const val COLOR_DOT_INACTIVE = 0x52FFFFFF
         private const val COLOR_TEXT_PRIMARY = 0xF5FFFFFF.toInt()
         private const val COLOR_TEXT_SECONDARY = 0xB8FFFFFF.toInt()
-        private const val COLOR_CLOSE_BG = 0xCC181B22.toInt()
-        private const val COLOR_CLOSE_BORDER = 0x38FFFFFF
+        private const val COLOR_CLOSE_BG = 0xCC262D3A.toInt()
+        private const val COLOR_CLOSE_BORDER = 0x70FFFFFF
         private const val COLOR_CLOSE_HOVER_BG = 0xFFE81123.toInt()
         private const val COLOR_CLOSE_HOVER_BORDER = 0x55FFFFFF
 

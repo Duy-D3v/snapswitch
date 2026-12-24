@@ -181,4 +181,14 @@ class HudPaginatorTest {
         assertEquals(2..2, HudPaginator.visiblePageRange(itemCount = 5, selectedIndex = 2, cardsPerPage = 0))
         assertEquals(2..2, HudPaginator.visiblePageRange(itemCount = 5, selectedIndex = 2, cardsPerPage = -4))
     }
+
+    @Test
+    fun shouldFitCenterThumbnailHandlesPortraitSquareLandscapeAndInvalidSizes() {
+        assertTrue(HudPaginator.shouldFitCenterThumbnail(180, 300))
+        assertTrue(HudPaginator.shouldFitCenterThumbnail(300, 300))
+        assertFalse(HudPaginator.shouldFitCenterThumbnail(480, 300))
+        assertFalse(HudPaginator.shouldFitCenterThumbnail(1600, 900))
+        assertFalse(HudPaginator.shouldFitCenterThumbnail(0, 300))
+        assertFalse(HudPaginator.shouldFitCenterThumbnail(300, -10))
+    }
 }
