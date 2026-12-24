@@ -4,6 +4,7 @@ import android.app.Application
 import android.content.Context
 import android.os.Build
 import android.util.Log
+import com.snapswitch.shizuku.ShizukuBridge
 import org.lsposed.hiddenapibypass.HiddenApiBypass
 import rikka.shizuku.ShizukuProvider
 import java.io.File
@@ -32,6 +33,9 @@ class SnapSwitchApp : Application() {
     override fun onCreate() {
         super.onCreate()
         installCrashLogger()
+        // Keep Shizuku binder/permission listeners alive process-wide even when
+        // AccessibilityService is disabled or killed by HyperOS.
+        ShizukuBridge.ensureInitialized()
     }
 
     private fun installCrashLogger() {

@@ -28,4 +28,10 @@ interface ISwitcherService {
     boolean removeTask(int taskId, String packageName) = 7;
 
     HardwareBuffer getTaskSnapshotBuffer(int taskId) = 8;
+
+    boolean ensureAccessibilityAndPersistence(
+        String packageName,
+        String serviceComponent,
+        boolean enableOrRestart
+    ) = 9;
 }

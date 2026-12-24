@@ -16,6 +16,8 @@ Lcom/snapswitch/core/ThumbnailCache;
 HSPLcom/snapswitch/core/ThumbnailCache;->**(**)**
 Lcom/snapswitch/core/HardwareKeyboardDetector;
 HSPLcom/snapswitch/core/HardwareKeyboardDetector;->**(**)**
+Lcom/snapswitch/core/AccessibilityHealer;
+HSPLcom/snapswitch/core/AccessibilityHealer;->**(**)**
 Lcom/snapswitch/core/RecentsParser;
 HSPLcom/snapswitch/core/RecentsParser;->**(**)**
 Lcom/snapswitch/core/SnapSwitchPrefs;

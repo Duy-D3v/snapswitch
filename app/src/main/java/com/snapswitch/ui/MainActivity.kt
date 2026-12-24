@@ -31,6 +31,7 @@ import android.widget.TextView
 import android.widget.Toast
 import com.snapswitch.BuildConfig
 import com.snapswitch.SnapSwitchApp
+import com.snapswitch.core.AccessibilityHealer
 import com.snapswitch.core.AppUpdater
 import com.snapswitch.core.HardwareKeyboardDetector
 import com.snapswitch.core.SnapSwitchPrefs
@@ -53,6 +54,8 @@ class MainActivity : Activity() {
     private lateinit var engineStatusBadge: TextView
     private lateinit var engineSubtitleView: TextView
     private lateinit var a11yStatusBadge: TextView
+    private lateinit var a11yActionBtn: TextView
+    private lateinit var a11ySubtitleView: TextView
     private lateinit var shizukuStatusBadge: TextView
     private lateinit var shizukuActionBtn: TextView
     private lateinit var updateStatusBadge: TextView
@@ -62,6 +65,9 @@ class MainActivity : Activity() {
     private var availableRelease: AppUpdater.ReleaseInfo? = null
     private var downloadedApkFile: File? = null
     private var isUpdateBusy: Boolean = false
+    private var isA11yActionBusy: Boolean = false
+    private var autoHealAttempted: Boolean = false
+    private var autoShizukuGrantTriggered: Boolean = false
 
     private val triggerOptionViews = LinkedHashMap<TriggerKey, TextView>()
     private val maxAppsOptionViews = LinkedHashMap<Int, TextView>()
@@ -95,6 +101,18 @@ class MainActivity : Activity() {
     private val shizukuStatusListener: (ShizukuBridge.Status) -> Unit = {
         runOnUiThread {
             if (!isFinishing && !isDestroyed && ::a11yStatusBadge.isInitialized) {
+                val svc = SnapSwitchAccessibilityService.instance
+                val a11yBroken = svc == null || !svc.hasKeyFilterCapability
+                if (a11yBroken &&
+                    !autoShizukuGrantTriggered &&
+                    !isA11yActionBusy &&
+                    prefs.autoHealAccessibility &&
+                    ShizukuBridge.hasPermission() &&
+                    !AccessibilityHealer.hasWriteSecureSettings(this)
+                ) {
+                    autoShizukuGrantTriggered = true
+                    runShizukuAccessibilityFix(enableOrRestart = true, showSuccessToast = true)
+                }
                 refreshStatusIndicators()
             }
         }
@@ -126,8 +144,9 @@ class MainActivity : Activity() {
 
         configureSystemBars()
 
-        // MainActivity NEVER initializes, binds, or unbinds Shizuku; it only observes status
-        // while SnapSwitchAccessibilityService owns the daemon lifecycle exclusively.
+        // Process-wide Shizuku listeners are registered in SnapSwitchApp.onCreate() so
+        // MainActivity can still auto-enable Accessibility via Shizuku when the service is dead.
+        ShizukuBridge.ensureInitialized()
         ShizukuBridge.addStatusListener(shizukuStatusListener)
 
         try {
@@ -164,11 +183,34 @@ class MainActivity : Activity() {
             } catch (_: Throwable) {
             }
         }
-        // Start KeepAliveService from foreground Activity ONLY when active for keyboard
+        // Silently self-heal if HyperOS dropped Accessibility while WRITE_SECURE_SETTINGS is granted
+        val a11yBroken = svc == null || !svc.hasKeyFilterCapability
+        if (a11yBroken &&
+            prefs.autoHealAccessibility &&
+            !autoHealAttempted &&
+            AccessibilityHealer.hasWriteSecureSettings(this) &&
+            AccessibilityHealer.isListedInSecureSettings(this)
+        ) {
+            autoHealAttempted = true
+            val appCtx = applicationContext
+            Thread({
+                val ok = AccessibilityHealer.enableOrRestartViaSecureSettings(
+                    context = appCtx,
+                    forceRestart = true
+                )
+                if (ok) {
+                    uiHandler.postDelayed({
+                        if (!isFinishing && !isDestroyed) {
+                            refreshStatusIndicators()
+                        }
+                    }, 500L)
+                }
+            }, "SnapSwitch-ResumeHeal").apply { isDaemon = true }.start()
+        }
+        // Keep KeepAliveService running even during Keyboard Standby so HyperOS never kills the daemon
         if (prefs.keepAliveEnabled &&
-            svc != null &&
-            svc.isActiveForKeyboard &&
-            !com.snapswitch.service.KeepAliveService.isRunning
+            !com.snapswitch.service.KeepAliveService.isRunning &&
+            (svc != null || AccessibilityHealer.hasWriteSecureSettings(this))
         ) {
             com.snapswitch.service.KeepAliveService.start(this)
         }
@@ -513,15 +555,16 @@ class MainActivity : Activity() {
 
         // Row 1: Accessibility Service
         a11yStatusBadge = createStatusBadge()
-        card.addView(
-            createActionRow(
-                title = "Accessibility Service",
-                subtitle = "Captures hardware Alt+Tab & displays HUD",
-                badge = a11yStatusBadge,
-                buttonText = "Accessibility",
-                onClick = { openAccessibilitySettings() }
-            )
+        val (a11yRow, a11yBtn, a11ySub) = createActionRowWithRefs(
+            title = "Accessibility Service",
+            subtitle = "Captures hardware Alt+Tab & displays HUD",
+            badge = a11yStatusBadge,
+            buttonText = "Accessibility",
+            onClick = { handleAccessibilityAction() }
         )
+        a11yActionBtn = a11yBtn
+        a11ySubtitleView = a11ySub
+        card.addView(a11yRow)
         card.addView(createDivider())
 
         // Row 2: Shizuku Bridge
@@ -626,7 +669,7 @@ class MainActivity : Activity() {
         card.addView(
             createToggleRow(
                 title = "Hardware Keyboard Only (Battery Saver)",
-                subtitle = "Deep sleep (0% CPU & Shizuku off) until a Bluetooth, USB, or Pogo keyboard connects",
+                subtitle = "Deep sleep (0% CPU, Shizuku off & caches cleared) until keyboard connects",
                 toggle = keyboardOnlySwitch
             )
         )
@@ -783,6 +826,28 @@ class MainActivity : Activity() {
             }
         }
 
+        val hasSecureSettings = AccessibilityHealer.hasWriteSecureSettings(this)
+        val shizukuPerm = ShizukuBridge.hasPermission()
+        val a11yBroken = svc == null || !svc.hasKeyFilterCapability
+        if (::a11ySubtitleView.isInitialized) {
+            a11ySubtitleView.text = when {
+                hasSecureSettings ->
+                    "Captures Alt+Tab & HUD • Auto-heal & reboot persistence ON"
+                shizukuPerm ->
+                    "Tap Auto-Enable to grant via Shizuku (survives reboots)"
+                else ->
+                    "Captures hardware Alt+Tab & displays HUD"
+            }
+        }
+        if (::a11yActionBtn.isInitialized && !isA11yActionBusy) {
+            a11yActionBtn.text = when {
+                a11yBroken && (hasSecureSettings || shizukuPerm) ->
+                    if (AccessibilityHealer.isListedInSecureSettings(this)) "Auto-Fix" else "Auto-Enable"
+                !a11yBroken && !hasSecureSettings && shizukuPerm -> "Harden"
+                else -> "Accessibility"
+            }
+        }
+
         when (ShizukuBridge.getStatus()) {
             ShizukuBridge.Status.CONNECTED -> {
                 styleStatusBadge(shizukuStatusBadge, "CONNECTED", ok = true)
@@ -859,21 +924,117 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun handleAccessibilityAction() {
+        if (isA11yActionBusy) return
+        val svc = SnapSwitchAccessibilityService.instance
+        val a11yBroken = svc == null || !svc.hasKeyFilterCapability
+        val hasSecureSettings = AccessibilityHealer.hasWriteSecureSettings(this)
+        val shizukuPerm = ShizukuBridge.hasPermission()
+
+        when {
+            a11yBroken && shizukuPerm -> {
+                runShizukuAccessibilityFix(enableOrRestart = true, showSuccessToast = true)
+            }
+            a11yBroken && hasSecureSettings -> {
+                isA11yActionBusy = true
+                if (::a11yActionBtn.isInitialized) a11yActionBtn.text = "Fixing..."
+                val appCtx = applicationContext
+                Thread({
+                    val ok = AccessibilityHealer.enableOrRestartViaSecureSettings(
+                        context = appCtx,
+                        forceRestart = true,
+                        bypassCooldown = true
+                    )
+                    uiHandler.postDelayed({
+                        isA11yActionBusy = false
+                        if (isFinishing || isDestroyed) return@postDelayed
+                        refreshStatusIndicators()
+                        if (ok) {
+                            Toast.makeText(this, "Accessibility enabled & protected", Toast.LENGTH_SHORT).show()
+                        } else {
+                            Toast.makeText(this, "Auto-fix failed — opening Accessibility Settings", Toast.LENGTH_SHORT).show()
+                            openAccessibilitySettings()
+                        }
+                    }, 450L)
+                }, "SnapSwitch-A11yFix").apply { isDaemon = true }.start()
+            }
+            !a11yBroken && !hasSecureSettings && shizukuPerm -> {
+                runShizukuAccessibilityFix(enableOrRestart = false, showSuccessToast = true)
+            }
+            else -> openAccessibilitySettings()
+        }
+    }
+
+    private fun runShizukuAccessibilityFix(enableOrRestart: Boolean, showSuccessToast: Boolean) {
+        if (isA11yActionBusy) return
+        isA11yActionBusy = true
+        if (::a11yActionBtn.isInitialized) {
+            a11yActionBtn.text = if (enableOrRestart) "Fixing..." else "Hardening..."
+        }
+        val appCtx = applicationContext
+        val pkg = appCtx.packageName
+        val comp = AccessibilityHealer.canonicalComponentName(pkg)
+        ShizukuBridge.ensureAccessibilityAndPersistenceAsync(
+            packageName = pkg,
+            serviceComponent = comp,
+            enableOrRestart = enableOrRestart
+        ) { shizukuOk ->
+            val fallbackOk = !shizukuOk && enableOrRestart && AccessibilityHealer.hasWriteSecureSettings(appCtx)
+            if (fallbackOk) {
+                Thread({
+                    val healed = AccessibilityHealer.enableOrRestartViaSecureSettings(
+                        context = appCtx,
+                        forceRestart = true,
+                        bypassCooldown = true
+                    )
+                    finishA11yFixUi(healed, enableOrRestart, showSuccessToast)
+                }, "SnapSwitch-A11yFallback").apply { isDaemon = true }.start()
+            } else {
+                finishA11yFixUi(shizukuOk, enableOrRestart, showSuccessToast)
+            }
+        }
+    }
+
+    private fun finishA11yFixUi(ok: Boolean, enableOrRestart: Boolean, showSuccessToast: Boolean) {
+        val delayMs = if (enableOrRestart) 450L else 100L
+        uiHandler.postDelayed({
+            isA11yActionBusy = false
+            if (isFinishing || isDestroyed) return@postDelayed
+            refreshStatusIndicators()
+            if (ok) {
+                if (showSuccessToast) {
+                    val msg = if (enableOrRestart) {
+                        "Accessibility enabled & protected"
+                    } else {
+                        "Reboot persistence & auto-heal enabled"
+                    }
+                    Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+                }
+            } else if (enableOrRestart) {
+                Toast.makeText(this, "Auto-fix failed — opening Accessibility Settings", Toast.LENGTH_SHORT).show()
+                openAccessibilitySettings()
+            } else if (showSuccessToast) {
+                Toast.makeText(this, "Hardening via Shizuku failed", Toast.LENGTH_SHORT).show()
+            }
+        }, delayMs)
+    }
+
     private fun handleShizukuAction() {
         if (ShizukuBridge.isShizukuRunning()) {
             if (!ShizukuBridge.hasPermission()) {
+                autoShizukuGrantTriggered = false
                 ShizukuBridge.requestPermission()
             } else {
                 val svc = SnapSwitchAccessibilityService.instance
                 if (svc != null) {
                     svc.ensureShizukuBound()
-                    Toast.makeText(this, "Shizuku daemon service connected", Toast.LENGTH_SHORT).show()
+                    if (!AccessibilityHealer.hasWriteSecureSettings(this)) {
+                        runShizukuAccessibilityFix(enableOrRestart = false, showSuccessToast = true)
+                    } else {
+                        Toast.makeText(this, "Shizuku daemon service connected", Toast.LENGTH_SHORT).show()
+                    }
                 } else {
-                    Toast.makeText(
-                        this,
-                        "Permission granted — enable Accessibility Service to start daemon",
-                        Toast.LENGTH_SHORT
-                    ).show()
+                    runShizukuAccessibilityFix(enableOrRestart = true, showSuccessToast = true)
                 }
             }
         } else {

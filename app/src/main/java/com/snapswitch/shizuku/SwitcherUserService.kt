@@ -22,6 +22,7 @@ import android.util.Log
 import androidx.annotation.Keep
 import com.snapswitch.ISwitcherService
 import com.snapswitch.RecentTaskInfo
+import com.snapswitch.core.AccessibilityHealer
 import com.snapswitch.core.RecentsParser
 import org.lsposed.hiddenapibypass.HiddenApiBypass
 import java.io.BufferedReader
@@ -336,6 +337,81 @@ class SwitcherUserService : ISwitcherService.Stub {
             return true
         }
         return false
+    }
+
+    override fun ensureAccessibilityAndPersistence(
+        packageName: String?,
+        serviceComponent: String?,
+        enableOrRestart: Boolean
+    ): Boolean {
+        val pkg = packageName?.trim().orEmpty()
+        val comp = serviceComponent?.trim().orEmpty()
+        val expectedComp = AccessibilityHealer.canonicalComponentName("com.snapswitch")
+        if (pkg != "com.snapswitch" || comp != expectedComp) {
+            Log.w(TAG, "Rejected ensureAccessibilityAndPersistence for invalid target: $pkg/$comp")
+            return false
+        }
+
+        return try {
+            val grantOut = runShellCommand(
+                arrayOf("pm", "grant", pkg, "android.permission.WRITE_SECURE_SETTINGS")
+            )
+            runShellCommand(arrayOf("cmd", "deviceidle", "whitelist", "+$pkg"))
+            runShellCommand(arrayOf("cmd", "appops", "set", pkg, "RUN_IN_BACKGROUND", "allow"))
+            runShellCommand(arrayOf("cmd", "appops", "set", pkg, "RUN_ANY_IN_BACKGROUND", "allow"))
+
+            var settingsOk = true
+            if (enableOrRestart) {
+                val currentRaw = runShellCommand(
+                    arrayOf("settings", "get", "secure", "enabled_accessibility_services")
+                )?.trim()
+                val withoutSelf = AccessibilityHealer.buildEnabledServicesList(
+                    currentRaw,
+                    pkg,
+                    includeSelf = false
+                )
+                val withSelf = AccessibilityHealer.buildEnabledServicesList(
+                    currentRaw,
+                    pkg,
+                    includeSelf = true
+                )
+
+                if (AccessibilityHealer.isServiceListed(currentRaw, pkg)) {
+                    if (withoutSelf.isEmpty()) {
+                        runShellCommand(
+                            arrayOf("settings", "delete", "secure", "enabled_accessibility_services")
+                        )
+                    } else {
+                        runShellCommand(
+                            arrayOf("settings", "put", "secure", "enabled_accessibility_services", withoutSelf)
+                        )
+                    }
+                    try {
+                        Thread.sleep(150L)
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                    }
+                }
+
+                val putServices = runShellCommand(
+                    arrayOf("settings", "put", "secure", "enabled_accessibility_services", withSelf)
+                )
+                val putEnabled = runShellCommand(
+                    arrayOf("settings", "put", "secure", "accessibility_enabled", "1")
+                )
+                settingsOk = putServices != null && putEnabled != null
+            }
+
+            val grantOk = grantOut != null && !grantOut.contains("Exception", ignoreCase = true)
+            Log.i(
+                TAG,
+                "ensureAccessibilityAndPersistence(enableOrRestart=$enableOrRestart) grantOk=$grantOk settingsOk=$settingsOk"
+            )
+            if (enableOrRestart) settingsOk else grantOk
+        } catch (t: Throwable) {
+            Log.w(TAG, "ensureAccessibilityAndPersistence failed: ${t.message}")
+            false
+        }
     }
 
     override fun getDiagnostics(): String {

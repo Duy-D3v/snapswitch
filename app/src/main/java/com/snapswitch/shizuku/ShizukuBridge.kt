@@ -14,6 +14,7 @@ import com.snapswitch.BuildConfig
 import com.snapswitch.ISwitcherService
 import com.snapswitch.RecentTaskInfo
 import rikka.shizuku.Shizuku
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Manages the Shizuku UserService connection exclusively on behalf of
@@ -56,13 +57,54 @@ object ShizukuBridge {
     @Volatile
     private var rebindScheduled: Boolean = false
 
+    private const val INITIAL_ONE_SHOT_TIMEOUT_MS = 6_000L
+    private const val ONE_SHOT_UNBIND_DELAY_MS = 2_500L
+
+    private val initialized = AtomicBoolean(false)
     private val mainHandler = Handler(Looper.getMainLooper())
     private val statusListeners = LinkedHashSet<(Status) -> Unit>()
+    private val pendingOneShotTasks = ArrayList<Pair<(ISwitcherService) -> Boolean, (Boolean) -> Unit>>()
+
+    private val delayedUnbindRunnable = Runnable {
+        if (!daemonActive && synchronized(pendingOneShotTasks) { pendingOneShotTasks.isEmpty() }) {
+            unbind()
+        }
+    }
+
+    private val oneShotTimeoutRunnable = Runnable {
+        flushPendingOneShotTasksFailed("bind_timeout")
+    }
+
+    private val shizukuBinderReceivedListener = Shizuku.OnBinderReceivedListener {
+        onBinderReceived()
+    }
+
+    private val shizukuBinderDeadListener = Shizuku.OnBinderDeadListener {
+        onBinderDead()
+    }
+
+    private val shizukuPermissionListener =
+        Shizuku.OnRequestPermissionResultListener { requestCode, grantResult ->
+            onPermissionResult(requestCode, grantResult)
+        }
 
     private val rebindRunnable = Runnable {
         rebindScheduled = false
         if (daemonActive) {
             ensureBoundIfPermitted()
+        }
+    }
+
+    fun ensureInitialized() {
+        if (!initialized.compareAndSet(false, true)) return
+        try {
+            Shizuku.addBinderReceivedListenerSticky(shizukuBinderReceivedListener)
+            Shizuku.addBinderDeadListener(shizukuBinderDeadListener)
+            Shizuku.addRequestPermissionResultListener(shizukuPermissionListener)
+            Log.i(TAG, "ShizukuBridge process-wide listeners registered")
+        } catch (t: Throwable) {
+            initialized.set(false)
+            Log.w(TAG, "ShizukuBridge.ensureInitialized failed: ${t.message}")
         }
     }
 
@@ -82,11 +124,14 @@ object ShizukuBridge {
             isBinding = false
             cancelScheduledRebind()
             if (binder != null && binder.pingBinder()) {
-                service = ISwitcherService.Stub.asInterface(binder)
+                val bound = ISwitcherService.Stub.asInterface(binder)
+                service = bound
                 rebindAttempt = 0
                 Log.i(TAG, "SwitcherUserService bound")
+                drainPendingOneShotTasks(bound)
             } else {
                 service = null
+                flushPendingOneShotTasksFailed("null_or_dead_binder")
                 scheduleRebindWithBackoff("null_or_dead_binder")
             }
             notifyStatusChanged()
@@ -104,6 +149,7 @@ object ShizukuBridge {
     fun setDaemonActive(active: Boolean) {
         daemonActive = active
         if (active) {
+            mainHandler.removeCallbacks(delayedUnbindRunnable)
             rebindAttempt = 0
             ensureBoundIfPermitted()
         } else {
@@ -129,15 +175,19 @@ object ShizukuBridge {
         service = null
         isBinding = false
         cancelScheduledRebind()
+        flushPendingOneShotTasksFailed("binder_dead")
         notifyStatusChanged()
     }
 
     fun onPermissionResult(requestCode: Int, grantResult: Int) {
         if (requestCode == REQUEST_CODE_SHIZUKU && grantResult == PackageManager.PERMISSION_GRANTED) {
             rebindAttempt = 0
-            if (daemonActive) {
-                ensureBoundIfPermitted()
+            val hasPending = synchronized(pendingOneShotTasks) { pendingOneShotTasks.isNotEmpty() }
+            if (daemonActive || hasPending) {
+                bindInternal(allowWhenDaemonInactive = hasPending)
             }
+        } else if (requestCode == REQUEST_CODE_SHIZUKU) {
+            flushPendingOneShotTasksFailed("permission_denied")
         }
         notifyStatusChanged()
     }
@@ -195,7 +245,11 @@ object ShizukuBridge {
     }
 
     fun ensureBoundIfPermitted() {
-        if (!daemonActive || !hasPermission()) return
+        bindInternal(allowWhenDaemonInactive = false)
+    }
+
+    private fun bindInternal(allowWhenDaemonInactive: Boolean) {
+        if ((!daemonActive && !allowWhenDaemonInactive) || !hasPermission()) return
         val existing = service
         if (existing != null && existing.asBinder().pingBinder()) return
         if (isBinding) return
@@ -207,9 +261,114 @@ object ShizukuBridge {
         } catch (t: Throwable) {
             isBinding = false
             Log.w(TAG, "bindUserService failed: ${t.message}")
+            if (allowWhenDaemonInactive) {
+                flushPendingOneShotTasksFailed("bind_exception")
+            }
             scheduleRebindWithBackoff("bind_exception")
         }
         notifyStatusChanged()
+    }
+
+    fun ensureAccessibilityAndPersistence(
+        packageName: String,
+        serviceComponent: String,
+        enableOrRestart: Boolean
+    ): Boolean {
+        val svc = getAliveService() ?: return false
+        return try {
+            svc.ensureAccessibilityAndPersistence(packageName, serviceComponent, enableOrRestart)
+        } catch (re: RemoteException) {
+            handleRemoteFailure("ensureAccessibilityAndPersistence", re)
+            false
+        } catch (t: Throwable) {
+            Log.w(TAG, "Shizuku ensureAccessibilityAndPersistence failed: ${t.message}")
+            false
+        }
+    }
+
+    /**
+     * Runs [ensureAccessibilityAndPersistence] even when SnapSwitchAccessibilityService is
+     * currently dead/disabled (daemonActive == false), binding SwitcherUserService transiently
+     * and scheduling a delayed unbind if the accessibility daemon doesn't take over within 2.5s.
+     */
+    fun ensureAccessibilityAndPersistenceAsync(
+        packageName: String,
+        serviceComponent: String,
+        enableOrRestart: Boolean,
+        onComplete: ((Boolean) -> Unit)? = null
+    ) {
+        if (!hasPermission()) {
+            mainHandler.post { onComplete?.invoke(false) }
+            return
+        }
+        val task: (ISwitcherService) -> Boolean = { svc ->
+            svc.ensureAccessibilityAndPersistence(packageName, serviceComponent, enableOrRestart)
+        }
+        val callback: (Boolean) -> Unit = { ok ->
+            mainHandler.post { onComplete?.invoke(ok) }
+        }
+        val existing = service
+        if (existing != null && existing.asBinder().pingBinder()) {
+            Thread({
+                val ok = try {
+                    task(existing)
+                } catch (re: RemoteException) {
+                    handleRemoteFailure("ensureAccessibilityAndPersistenceAsync", re)
+                    false
+                } catch (t: Throwable) {
+                    Log.w(TAG, "One-shot Shizuku heal failed: ${t.message}")
+                    false
+                }
+                callback(ok)
+            }, "SnapSwitch-ShizukuHeal").apply { isDaemon = true }.start()
+            return
+        }
+
+        mainHandler.removeCallbacks(delayedUnbindRunnable)
+        synchronized(pendingOneShotTasks) {
+            pendingOneShotTasks.add(task to callback)
+        }
+        mainHandler.removeCallbacks(oneShotTimeoutRunnable)
+        mainHandler.postDelayed(oneShotTimeoutRunnable, INITIAL_ONE_SHOT_TIMEOUT_MS)
+        bindInternal(allowWhenDaemonInactive = true)
+    }
+
+    private fun drainPendingOneShotTasks(bound: ISwitcherService) {
+        val batch = synchronized(pendingOneShotTasks) {
+            if (pendingOneShotTasks.isEmpty()) return
+            ArrayList(pendingOneShotTasks).also { pendingOneShotTasks.clear() }
+        }
+        mainHandler.removeCallbacks(oneShotTimeoutRunnable)
+        Thread({
+            for ((task, cb) in batch) {
+                val ok = try {
+                    task(bound)
+                } catch (re: RemoteException) {
+                    handleRemoteFailure("oneShotTask", re)
+                    false
+                } catch (t: Throwable) {
+                    Log.w(TAG, "One-shot Shizuku task error: ${t.message}")
+                    false
+                }
+                cb(ok)
+            }
+            if (!daemonActive) {
+                mainHandler.removeCallbacks(delayedUnbindRunnable)
+                mainHandler.postDelayed(delayedUnbindRunnable, ONE_SHOT_UNBIND_DELAY_MS)
+            }
+        }, "SnapSwitch-ShizukuHealBatch").apply { isDaemon = true }.start()
+    }
+
+    private fun flushPendingOneShotTasksFailed(reason: String) {
+        val batch = synchronized(pendingOneShotTasks) {
+            if (pendingOneShotTasks.isEmpty()) return
+            ArrayList(pendingOneShotTasks).also { pendingOneShotTasks.clear() }
+        }
+        mainHandler.removeCallbacks(oneShotTimeoutRunnable)
+        Log.w(TAG, "Flushing ${batch.size} one-shot Shizuku task(s) as failed ($reason)")
+        for ((_, cb) in batch) {
+            cb(false)
+        }
     }
 
     fun unbind() {

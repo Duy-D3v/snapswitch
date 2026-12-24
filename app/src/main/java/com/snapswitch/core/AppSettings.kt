@@ -54,6 +54,10 @@ class SnapSwitchPrefs(context: Context) {
     var keyboardOnlyMode: Boolean = true
         private set
 
+    @Volatile
+    var autoHealAccessibility: Boolean = true
+        private set
+
     private var onChangedCallback: ((String?) -> Unit)? = null
 
     private val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
@@ -99,6 +103,7 @@ class SnapSwitchPrefs(context: Context) {
         maxApps = prefs.getInt(KEY_MAX_APPS, DEFAULT_MAX_APPS).coerceIn(4, 40)
         keepAliveEnabled = prefs.getBoolean(KEY_KEEP_ALIVE, defaultKeepAliveEnabled())
         keyboardOnlyMode = prefs.getBoolean(KEY_KEYBOARD_ONLY, true)
+        autoHealAccessibility = prefs.getBoolean(KEY_AUTO_HEAL_A11Y, true)
     }
 
     fun setTriggerKey(value: TriggerKey) {
@@ -138,6 +143,11 @@ class SnapSwitchPrefs(context: Context) {
         prefs.edit().putBoolean(KEY_KEYBOARD_ONLY, enabled).apply()
     }
 
+    fun setAutoHealAccessibility(enabled: Boolean) {
+        autoHealAccessibility = enabled
+        prefs.edit().putBoolean(KEY_AUTO_HEAL_A11Y, enabled).apply()
+    }
+
     companion object {
         const val PREFS_NAME = "snapswitch_prefs"
         const val KEY_SCHEMA_VERSION = "prefs_schema_version"
@@ -150,6 +160,7 @@ class SnapSwitchPrefs(context: Context) {
         const val KEY_MAX_APPS = "max_apps"
         const val KEY_KEEP_ALIVE = "keep_alive_enabled"
         const val KEY_KEYBOARD_ONLY = "keyboard_only_mode"
+        const val KEY_AUTO_HEAL_A11Y = "auto_heal_accessibility"
 
         const val OPTIMAL_RESTORE_DELAY_MS = 45
         const val DEFAULT_RESTORE_DELAY_MS = OPTIMAL_RESTORE_DELAY_MS

@@ -12,6 +12,8 @@ import android.os.Build
 import android.os.IBinder
 import android.util.Log
 import com.snapswitch.R
+import com.snapswitch.core.AccessibilityHealer
+import com.snapswitch.core.SnapSwitchPrefs
 import com.snapswitch.ui.MainActivity
 
 /**
@@ -56,6 +58,18 @@ class KeepAliveService : Service() {
             }
             isRunning = true
             Log.i(SnapSwitchAccessibilityService.VERIFY_TAG, "KeepAliveService active (IMPORTANCE_MIN)")
+            if (SnapSwitchAccessibilityService.instance == null &&
+                SnapSwitchPrefs(this).autoHealAccessibility &&
+                AccessibilityHealer.hasWriteSecureSettings(this)
+            ) {
+                val appCtx = applicationContext
+                Thread({
+                    AccessibilityHealer.enableOrRestartViaSecureSettings(
+                        context = appCtx,
+                        forceRestart = true
+                    )
+                }, "SnapSwitch-KeepAliveHeal").apply { isDaemon = true }.start()
+            }
         } catch (t: Throwable) {
             isRunning = false
             Log.w(SnapSwitchAccessibilityService.VERIFY_TAG, "KeepAliveService startForeground skipped: ${t.message}")
@@ -111,8 +125,8 @@ class KeepAliveService : Service() {
         )
         return Notification.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_snapswitch)
-            .setContentTitle("SnapSwitch daemon active")
-            .setContentText("Alt+Tab ready • You can hide this channel in notification settings")
+            .setContentTitle("SnapSwitch shield active")
+            .setContentText("Accessibility protection ready • Safe to hide in notification settings")
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setShowWhen(false)

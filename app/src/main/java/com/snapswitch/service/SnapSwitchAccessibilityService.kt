@@ -21,6 +21,7 @@ import android.view.Display
 import android.view.KeyEvent
 import android.view.accessibility.AccessibilityEvent
 import com.snapswitch.RecentTaskInfo
+import com.snapswitch.core.AccessibilityHealer
 import com.snapswitch.core.CycleStateMachine
 import com.snapswitch.core.FallbackTaskTracker
 import com.snapswitch.core.HardwareKeyboardDetector
@@ -29,7 +30,6 @@ import com.snapswitch.core.RecentsParser
 import com.snapswitch.core.SnapSwitchPrefs
 import com.snapswitch.core.ThumbnailCache
 import com.snapswitch.shizuku.ShizukuBridge
-import rikka.shizuku.Shizuku
 import java.io.File
 import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
@@ -187,24 +187,26 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
     private var pendingPreWarmPackage: String? = null
     private var capturePending: Boolean = false
     private var receiverRegistered: Boolean = false
-    private var shizukuListenersRegistered: Boolean = false
-
-    private val shizukuBinderReceivedListener = Shizuku.OnBinderReceivedListener {
-        ShizukuBridge.onBinderReceived()
-    }
-
-    private val shizukuBinderDeadListener = Shizuku.OnBinderDeadListener {
-        ShizukuBridge.onBinderDead()
-    }
-
-    private val shizukuPermissionListener = Shizuku.OnRequestPermissionResultListener { requestCode, grantResult ->
-        ShizukuBridge.onPermissionResult(requestCode, grantResult)
-    }
+    private val persistenceHardened = AtomicBoolean(false)
 
     private val shizukuConnectListener: (ShizukuBridge.Status) -> Unit = { status ->
         if (status == ShizukuBridge.Status.CONNECTED) {
             if (isActiveForKeyboard) {
                 scheduleRecentsWarmup(0L)
+            }
+            if (persistenceHardened.compareAndSet(false, true)) {
+                recentsExecutor.execute {
+                    try {
+                        ShizukuBridge.ensureAccessibilityAndPersistence(
+                            packageName = packageName,
+                            serviceComponent = AccessibilityHealer.canonicalComponentName(packageName),
+                            enableOrRestart = false
+                        )
+                    } catch (t: Throwable) {
+                        persistenceHardened.set(false)
+                        Log.w(VERIFY_TAG, "Background persistence hardening skipped: ${t.message}")
+                    }
+                }
             }
         } else {
             hasShizukuRecentsSnapshot = false
@@ -366,10 +368,11 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
         }
         hudController.attach()
 
-        registerShizukuListeners()
+        ShizukuBridge.ensureInitialized()
         registerInputDeviceListener()
         ShizukuBridge.addStatusListener(shizukuConnectListener)
         updateKeyboardPowerState(reason = "service_connected")
+        syncKeepAliveService()
 
         val filter = IntentFilter().apply {
             addAction(Intent.ACTION_SCREEN_OFF)
@@ -387,29 +390,6 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
             "SnapSwitchAccessibilityService connected (trigger=${prefs.triggerKey.label}, " +
                 "keyFilterCap=$hasKeyFilterCapability, maxApps=${prefs.maxApps}, keepAlivePref=${prefs.keepAliveEnabled})"
         )
-    }
-
-    private fun registerShizukuListeners() {
-        if (shizukuListenersRegistered) return
-        try {
-            Shizuku.addBinderReceivedListenerSticky(shizukuBinderReceivedListener)
-            Shizuku.addBinderDeadListener(shizukuBinderDeadListener)
-            Shizuku.addRequestPermissionResultListener(shizukuPermissionListener)
-            shizukuListenersRegistered = true
-        } catch (t: Throwable) {
-            Log.w(VERIFY_TAG, "Failed registering Shizuku listeners: ${t.message}")
-        }
-    }
-
-    private fun unregisterShizukuListeners() {
-        if (!shizukuListenersRegistered) return
-        try {
-            Shizuku.removeBinderReceivedListener(shizukuBinderReceivedListener)
-            Shizuku.removeBinderDeadListener(shizukuBinderDeadListener)
-            Shizuku.removeRequestPermissionResultListener(shizukuPermissionListener)
-        } catch (_: Throwable) {
-        }
-        shizukuListenersRegistered = false
     }
 
     private fun registerInputDeviceListener() {
@@ -456,7 +436,9 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
                 scheduleRecentsWarmup(100L)
                 Log.i(VERIFY_TAG, "power=ACTIVE kb=${kbName ?: "always_on"} reason=$reason")
             } else {
-                // Deep battery standby: zero window events, stop Shizuku UserService & KeepAlive, drop RAM/GPU caches
+                // Deep battery standby: zero window events, unbind Shizuku UserService, drop RAM/GPU caches.
+                // Keep KeepAliveService running (0% CPU, 0 wakelocks) so HyperOS never kills Accessibility
+                // or InputDeviceListener while idle (matches Key Mapper's durability model).
                 setAccessibilityEventTypes(0)
                 stateMachine.resetAll()
                 cancelPendingCaptures()
@@ -468,7 +450,6 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
                 hudController.hide()
                 ShizukuBridge.setDaemonActive(false)
                 ShizukuBridge.unbind()
-                KeepAliveService.stop(this)
                 thumbnailCache.trimToSize(0)
                 ThumbnailCache.releaseGpuResources()
                 if (::metadataCache.isInitialized) metadataCache.trimToSize(0)
@@ -482,8 +463,10 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
     private fun setAccessibilityEventTypes(eventTypes: Int) {
         try {
             val info = serviceInfo ?: return
-            if (info.eventTypes != eventTypes) {
+            val desiredFlags = info.flags or AccessibilityServiceInfo.FLAG_REQUEST_FILTER_KEY_EVENTS
+            if (info.eventTypes != eventTypes || info.flags != desiredFlags) {
                 info.eventTypes = eventTypes
+                info.flags = desiredFlags
                 serviceInfo = info
             }
         } catch (t: Throwable) {
@@ -493,7 +476,7 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
 
     private fun syncKeepAliveService() {
         if (!::prefs.isInitialized) return
-        if (prefs.keepAliveEnabled && isActiveForKeyboard) {
+        if (prefs.keepAliveEnabled) {
             KeepAliveService.start(this)
         } else {
             KeepAliveService.stop(this)
@@ -745,7 +728,6 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
 
     override fun onDestroy() {
         unregisterInputDeviceListener()
-        unregisterShizukuListeners()
         ShizukuBridge.removeStatusListener(shizukuConnectListener)
         ShizukuBridge.setDaemonActive(false)
         ShizukuBridge.unbind()
