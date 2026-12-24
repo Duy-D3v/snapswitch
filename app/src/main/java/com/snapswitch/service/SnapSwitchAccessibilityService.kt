@@ -183,6 +183,7 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
 
     private var pendingCapturePackage: String? = null
     private var pendingRetryPackage: String? = null
+    private var pendingRetryCount: Int = 0
     @Volatile
     private var pendingPreWarmPackage: String? = null
     private var capturePending: Boolean = false
@@ -224,8 +225,9 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
 
     private val captureRetryRunnable = Runnable {
         val pkg = pendingRetryPackage ?: return@Runnable
+        val attempt = pendingRetryCount
         pendingRetryPackage = null
-        captureThumbnailForPackage(pkg, retryCount = 1)
+        captureThumbnailForPackage(pkg, retryCount = attempt)
     }
 
     private val preWarmSnapshotRunnable = Runnable {
@@ -532,12 +534,13 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
                 schedulePreWarmSnapshot(prevPkg)
             }
 
-            // Only run full-screen takeScreenshot() fallback when Shizuku TaskSnapshot IPC is unavailable.
-            // When Shizuku is connected, TaskSnapshot provides clean per-window surfaces with zero wallpaper leaks.
-            if (prefs.thumbnailsEnabled && ShizukuBridge.getStatus() != ShizukuBridge.Status.CONNECTED) {
+            // Tier-2 takeScreenshot() runs whenever a fresh Tier-1 TaskSnapshot isn't already available
+            // (essential on non-root Shizuku HyperOS Android 16/17 where getTaskSnapshot is restricted).
+            if (prefs.thumbnailsEnabled && !thumbnailCache.isFreshSnapshot(pkg, SNAPSHOT_FRESHNESS_MS)) {
                 if (pkg != pendingCapturePackage || !capturePending) {
                     pendingCapturePackage = pkg
                     pendingRetryPackage = null
+                    pendingRetryCount = 0
                     capturePending = true
                     mainHandler.removeCallbacks(captureRunnable)
                     mainHandler.removeCallbacks(captureRetryRunnable)
@@ -1165,6 +1168,7 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
         capturePending = false
         pendingCapturePackage = null
         pendingRetryPackage = null
+        pendingRetryCount = 0
         mainHandler.removeCallbacks(captureRunnable)
         mainHandler.removeCallbacks(captureRetryRunnable)
     }
@@ -1413,13 +1417,25 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
 
     private fun captureThumbnailForPackage(targetPkg: String, retryCount: Int) {
         if (!prefs.thumbnailsEnabled ||
-            ShizukuBridge.getStatus() == ShizukuBridge.Status.CONNECTED ||
             hudController.isVisible() ||
             isNonAppWindowActive ||
             activeForegroundPackage != targetPkg ||
-            (lastHudHiddenElapsedMs > 0L &&
-                (SystemClock.elapsedRealtime() - lastHudHiddenElapsedMs) < POST_HUD_SCREENSHOT_COOLDOWN_MS)
+            thumbnailCache.isFreshSnapshot(targetPkg, SNAPSHOT_FRESHNESS_MS)
         ) {
+            return
+        }
+        val sinceHudHide = if (lastHudHiddenElapsedMs > 0L) {
+            SystemClock.elapsedRealtime() - lastHudHiddenElapsedMs
+        } else {
+            POST_HUD_SCREENSHOT_COOLDOWN_MS
+        }
+        if (sinceHudHide < POST_HUD_SCREENSHOT_COOLDOWN_MS) {
+            // Reschedule for the remaining cooldown instead of dropping the capture permanently
+            val waitMs = (POST_HUD_SCREENSHOT_COOLDOWN_MS - sinceHudHide).coerceAtLeast(80L)
+            pendingCapturePackage = targetPkg
+            capturePending = true
+            mainHandler.removeCallbacks(captureRunnable)
+            mainHandler.postDelayed(captureRunnable, waitMs)
             return
         }
         if (!isCapturingScreenshot.compareAndSet(false, true)) return
@@ -1435,10 +1451,10 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
                             // Double-check epoch and foreground state AFTER capture before decoding or caching
                             if (!prefs.thumbnailsEnabled ||
                                 captureEpoch.get() != expectedEpoch ||
-                                ShizukuBridge.getStatus() == ShizukuBridge.Status.CONNECTED ||
                                 hudController.isVisible() ||
                                 isNonAppWindowActive ||
-                                activeForegroundPackage != targetPkg
+                                activeForegroundPackage != targetPkg ||
+                                thumbnailCache.isFreshSnapshot(targetPkg, SNAPSHOT_FRESHNESS_MS)
                             ) {
                                 try {
                                     screenshot.hardwareBuffer.close()
@@ -1453,10 +1469,10 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
                             if (bmp != null &&
                                 prefs.thumbnailsEnabled &&
                                 captureEpoch.get() == expectedEpoch &&
-                                ShizukuBridge.getStatus() != ShizukuBridge.Status.CONNECTED &&
                                 !hudController.isVisible() &&
                                 !isNonAppWindowActive &&
-                                activeForegroundPackage == targetPkg
+                                activeForegroundPackage == targetPkg &&
+                                !thumbnailCache.isFreshSnapshot(targetPkg, SNAPSHOT_FRESHNESS_MS)
                             ) {
                                 val taskId = warmRecentsCache.firstOrNull {
                                     it.packageName == targetPkg
@@ -1479,13 +1495,14 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
                     override fun onFailure(errorCode: Int) {
                         isCapturingScreenshot.set(false)
                         if (errorCode == ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT &&
-                            retryCount == 0 &&
+                            retryCount < 2 &&
                             prefs.thumbnailsEnabled &&
                             !hudController.isVisible() &&
                             !isNonAppWindowActive &&
                             activeForegroundPackage == targetPkg
                         ) {
                             pendingRetryPackage = targetPkg
+                            pendingRetryCount = retryCount + 1
                             mainHandler.removeCallbacks(captureRetryRunnable)
                             mainHandler.postDelayed(captureRetryRunnable, SCREENSHOT_RETRY_DELAY_MS)
                         }
@@ -1570,14 +1587,19 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
         ) {
             return true
         }
-        if (cls != null && (
-                cls.contains("Toast") ||
-                    cls.contains("VolumeDialog") ||
-                    cls.contains("InputMethod") ||
-                    cls.contains("PopupWindow")
-                )
-        ) {
-            return true
+        if (cls != null) {
+            val lowerCls = cls.lowercase()
+            if (cls.contains("Toast") ||
+                cls.contains("VolumeDialog") ||
+                cls.contains("InputMethod") ||
+                cls.contains("PopupWindow") ||
+                lowerCls.contains("searchoverlay") ||
+                lowerCls.contains("assistant") ||
+                lowerCls.contains("voicesearch") ||
+                lowerCls.contains("lensoverlay")
+            ) {
+                return true
+            }
         }
         return false
     }
@@ -1608,9 +1630,9 @@ class SnapSwitchAccessibilityService : AccessibilityService() {
         const val EXTRA_MODE = "mode"
         const val EXTRA_VERIFY = "verify"
 
-        private const val SCREENSHOT_DEBOUNCE_MS = 550L
-        private const val POST_HUD_SCREENSHOT_COOLDOWN_MS = 1500L
-        private const val SCREENSHOT_RETRY_DELAY_MS = 1100L
+        private const val SCREENSHOT_DEBOUNCE_MS = 450L
+        private const val POST_HUD_SCREENSHOT_COOLDOWN_MS = 350L
+        private const val SCREENSHOT_RETRY_DELAY_MS = 1050L
         private const val PRE_WARM_SNAPSHOT_DEBOUNCE_MS = 200L
         private const val RECENTS_WARMUP_DEBOUNCE_MS = 100L
         private const val HUD_REVEAL_DELAY_MS = 65L
